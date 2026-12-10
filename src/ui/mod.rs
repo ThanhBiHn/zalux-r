@@ -114,12 +114,13 @@ impl RootShell {
         subs.push(cx.observe_window_activation(window, |_this, window, _cx| {
             system::SystemManager::set_window_focused(window.is_window_active());
         }));
-        subs.push(cx.observe(&store, |this, _, cx| {
+        subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
             let unread = this.store.read(cx).unread_total();
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
                 system::SystemManager::set_unread(unread);
             }
+            window.refresh();
             cx.notify();
         }));
 
@@ -332,6 +333,14 @@ impl RootShell {
             if had_modal_or_popover {
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        if ctrl_or_cmd && !shift && key.eq_ignore_ascii_case("q") {
+            self.store.update(cx, |_, cx| {
+                cx.emit(AppEvent::QuitApp);
+            });
+            cx.stop_propagation();
             return;
         }
 

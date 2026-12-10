@@ -39,11 +39,38 @@ fn millis() -> i64 {
 }
 
 fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "zalo-lite".to_string())
+    if let Ok(s) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Zalux".to_string()
+}
+
+fn json_uid_string(v: Option<&serde_json::Value>) -> Option<String> {
+    match v {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() && s.trim() != "0" => {
+            Some(s.trim().to_string())
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let s = n.to_string();
+            if !s.is_empty() && s != "0" {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Cấu trúc tham số yêu cầu đăng nhập phiên desktop:
@@ -203,6 +230,9 @@ pub async fn poll_scan(client: &reqwest::Client, scan_url: &str) -> Result<QrSta
     let resp = fetch_json_tolerant(client, scan_url).await?;
     let Some(resp) = resp else { return Ok(QrStatus::Waiting) };
     let data = &resp["data"];
+    if json_uid_string(data.get("uid")).is_some() {
+        return Ok(QrStatus::Confirmed(data.clone()));
+    }
     if data.get("avatar").and_then(|a| a.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
         || data.get("display_name").and_then(|n| n.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
     {
@@ -222,8 +252,11 @@ pub async fn poll_confirm(client: &reqwest::Client, confirm_url: &str) -> Result
     let resp = fetch_json_tolerant(client, confirm_url).await?;
     let Some(resp) = resp else { return Ok(QrStatus::Waiting) };
     let data = &resp["data"];
-    if data.get("uid").and_then(|u| u.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+    if json_uid_string(data.get("uid")).is_some() {
         return Ok(QrStatus::Confirmed(data.clone()));
+    }
+    if let Some(nq) = extract_fresh_qr(&resp) {
+        return Ok(nq);
     }
     Ok(expired_or(&resp))
 }
@@ -244,12 +277,26 @@ fn extract_fresh_qr(resp: &serde_json::Value) -> Option<QrStatus> {
 }
 
 fn expired_or(resp: &serde_json::Value) -> QrStatus {
+    let err_code = resp.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
     let msg = resp
         .get("error_message")
         .and_then(|m| m.as_str())
         .unwrap_or("")
         .to_lowercase();
-    if msg.contains("expir") || msg.contains("timeout") {
+    if msg.contains("expir")
+        || msg.contains("timeout")
+        || msg.contains("hết hạn")
+        || msg.contains("het han")
+        || msg.contains("reject")
+        || msg.contains("cancel")
+        || msg.contains("từ chối")
+        || msg.contains("tu choi")
+        || msg.contains("đã huỷ")
+        || msg.contains("đã hủy")
+        || msg.contains("invalid")
+        || msg.contains("không hợp lệ")
+        || (err_code != 0 && err_code != 8 && !msg.is_empty() && !msg.contains("wait") && !msg.contains("chờ"))
+    {
         QrStatus::Expired
     } else {
         QrStatus::Waiting
@@ -485,10 +532,14 @@ pub async fn complete_login(client: &reqwest::Client, ctx: &mut Context) -> Resu
     p.insert("type".into(), ctx.api_type.to_string());
     p.insert("client_version".into(), ctx.api_version.to_string());
     p.insert("computer_name".into(), hostname());
-    let _srv1: serde_json::Value = client
-        .get(&make_url(ctx, GET_SERVER_INFO_URL, &p, false)?)
-        .send()
-        .await?
+    let mut req1 = client.get(&make_url(ctx, GET_SERVER_INFO_URL, &p, false)?);
+    let ck1 = crate::webqr::cookie_header();
+    if !ck1.is_empty() {
+        req1 = req1.header("cookie", ck1);
+    }
+    let http1 = req1.send().await?;
+    crate::webqr::absorb_cookies(http1.headers());
+    let _srv1: serde_json::Value = http1
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(1): {e}")))?;
@@ -497,10 +548,14 @@ pub async fn complete_login(client: &reqwest::Client, ctx: &mut Context) -> Resu
     let sign = crate::login::server_signkey_for(ctx, &hostname());
     let mut p2 = p.clone();
     p2.insert("signkey".into(), sign);
-    let _srv2: serde_json::Value = client
-        .get(&make_url(ctx, GET_SERVER_INFO_URL, &p2, false)?)
-        .send()
-        .await?
+    let mut req2 = client.get(&make_url(ctx, GET_SERVER_INFO_URL, &p2, false)?);
+    let ck2 = crate::webqr::cookie_header();
+    if !ck2.is_empty() {
+        req2 = req2.header("cookie", ck2);
+    }
+    let http2 = req2.send().await?;
+    crate::webqr::absorb_cookies(http2.headers());
+    let _srv2: serde_json::Value = http2
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(2): {e}")))?;
@@ -512,10 +567,14 @@ pub async fn complete_login(client: &reqwest::Client, ctx: &mut Context) -> Resu
     let enc = encrypt_params(ctx, &payload, "getlogininfo", true)?;
     let encrypt_key = enc.enk.clone().ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
     let url = make_url(ctx, GET_LOGIN_INFO_URL, &enc.params, false)?;
-    let resp: serde_json::Value = client
-        .get(&url)
-        .send()
-        .await?
+    let mut req3 = client.get(&url);
+    let ck3 = crate::webqr::cookie_header();
+    if !ck3.is_empty() {
+        req3 = req3.header("cookie", ck3);
+    }
+    let http3 = req3.send().await?;
+    crate::webqr::absorb_cookies(http3.headers());
+    let resp: serde_json::Value = http3
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getLoginInfo http: {e}")))?;
@@ -532,7 +591,7 @@ pub async fn complete_login(client: &reqwest::Client, ctx: &mut Context) -> Resu
     }
     eprintln!("[login] getLoginInfo ok, inner keys={}", inner["data"].as_object().map(|o| o.len()).unwrap_or(0));
     let info = inner["data"].clone();
-    let uid = info.get("uid").and_then(|u| u.as_str()).unwrap_or("").to_string();
+    let uid = json_uid_string(info.get("uid")).unwrap_or_default();
     let secret_key = info.get("zpw_enk").and_then(|s| s.as_str()).unwrap_or("").to_string();
     if uid.is_empty() || secret_key.is_empty() {
         return Err(ZaloApiError::Message("getLoginInfo: missing uid/zpw_enk".into()));
@@ -638,5 +697,26 @@ mod tests {
         assert!(s.contains("dkey:<redacted>"));
         assert!(s.contains("zpw_kt:<redacted>"));
         assert!(s.contains("is_sync=1"));
+    }
+
+    #[test]
+    fn qr_uid_and_expired_helpers_cover_numeric_uid_and_vi_messages() {
+        assert_eq!(json_uid_string(Some(&json!("123456"))), Some("123456".into()));
+        assert_eq!(json_uid_string(Some(&json!(987654321u64))), Some("987654321".into()));
+        assert_eq!(json_uid_string(Some(&json!("0"))), None);
+        assert_eq!(json_uid_string(Some(&json!(0))), None);
+
+        assert!(matches!(
+            expired_or(&json!({"error_code": -1, "error_message": "Mã QR đã hết hạn"})),
+            QrStatus::Expired
+        ));
+        assert!(matches!(
+            expired_or(&json!({"error_code": -2, "error_message": "Người dùng đã từ chối"})),
+            QrStatus::Expired
+        ));
+        assert!(matches!(
+            expired_or(&json!({"error_code": 8, "error_message": "waiting"})),
+            QrStatus::Waiting
+        ));
     }
 }

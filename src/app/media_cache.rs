@@ -19,8 +19,8 @@ use smallvec::SmallVec;
 
 use crate::api;
 
-const MAX_AVATAR_ENTRIES: usize = 380;
-const MAX_AVATAR_BYTES: usize = 24 * 1024 * 1024; // 24 MB (~380 avatar/thumb ≤160px nóng 0ms)
+const MAX_AVATAR_ENTRIES: usize = 640;
+const MAX_AVATAR_BYTES: usize = 40 * 1024 * 1024; // 40 MB (~640 avatar/thumb ≤160px nóng 0ms, tránh thrash danh bạ lớn)
 const MAX_MEDIA_ENTRIES: usize = 128;
 const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
 const MAX_LIGHTBOX_ENTRIES: usize = 3;

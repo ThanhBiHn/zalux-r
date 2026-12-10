@@ -221,7 +221,8 @@ impl AppCore {
         interval_secs: i64,
         generation: u64,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(60) as u64);
+        let mut deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+        let mut early_confirm: Option<Value> = None;
 
         loop {
             if generation != self.current_qr_generation() {
@@ -245,13 +246,18 @@ impl AppCore {
                     if !c2.is_empty() {
                         confirm_url = c2;
                     }
+                    deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
                     self.emit_status(json!({
                         "state": "waiting",
                         "qr_image": qr_image_b64,
                         "refreshed": true,
                     }));
                 }
-                Ok(qr::QrStatus::Waiting) | Ok(qr::QrStatus::Confirmed(_)) => {
+                Ok(qr::QrStatus::Confirmed(data)) => {
+                    early_confirm = Some(data);
+                    break;
+                }
+                Ok(qr::QrStatus::Waiting) => {
                     self.emit_status(json!({"state": "waiting"}));
                 }
                 Ok(qr::QrStatus::Scanned { avatar, name }) => {
@@ -274,31 +280,35 @@ impl AppCore {
             tokio::time::sleep(Duration::from_secs(interval_secs.max(2) as u64)).await;
         }
 
-        let confirm_deadline = deadline + Duration::from_secs(60);
-        let confirm_data = loop {
-            if generation != self.current_qr_generation() {
-                return;
-            }
-            if self.cancel_flag() {
-                self.emit_status(json!({"state": "cancelled"}));
-                return;
-            }
-            if Instant::now() > confirm_deadline {
-                self.emit_status(json!({"state": "expired"}));
-                return;
-            }
-            match qr::poll_confirm(&client, &confirm_url).await {
-                Ok(qr::QrStatus::Confirmed(data)) => {
-                    break data;
+        let confirm_data = if let Some(data) = early_confirm {
+            data
+        } else {
+            let confirm_deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                if generation != self.current_qr_generation() {
+                    return;
                 }
-                Ok(qr::QrStatus::Expired) => {
+                if self.cancel_flag() {
+                    self.emit_status(json!({"state": "cancelled"}));
+                    return;
+                }
+                if Instant::now() > confirm_deadline {
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
-                Ok(_) => {}
-                Err(e) => eprintln!("[qr] confirm poll: {e}"),
+                match qr::poll_confirm(&client, &confirm_url).await {
+                    Ok(qr::QrStatus::Confirmed(data)) => {
+                        break data;
+                    }
+                    Ok(qr::QrStatus::Expired) | Ok(qr::QrStatus::NewQr { .. }) => {
+                        self.emit_status(json!({"state": "expired"}));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[qr] confirm poll: {e}"),
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         };
 
         self.emit_status(json!({"state": "confirmed"}));

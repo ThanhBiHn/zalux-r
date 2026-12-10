@@ -582,6 +582,18 @@ fn run_1v1_capture_loop(
         let stop_prev = stop.clone();
         std::thread::spawn(move || {
             let mut preview_dec = LiveVideoDecoder::new(false).ok();
+            let ff_fallback = if preview_dec.is_none() {
+                start_ffmpeg_mjpeg_pipe(
+                    core_prev.clone(),
+                    call_id,
+                    None,
+                    Some("1v1-local"),
+                    stop_prev.clone(),
+                    360,
+                )
+            } else {
+                None
+            };
             let mut last_prev = Instant::now() - Duration::from_secs(1);
             while !stop_prev.load(Ordering::Relaxed) {
                 match prev_rx.recv_timeout(Duration::from_millis(120)) {
@@ -610,12 +622,17 @@ fn run_1v1_capture_loop(
                                     }
                                 }
                             }
+                        } else if let Some(tx) = ff_fallback.as_ref() {
+                            if tx.try_send((au, false)).is_err() {
+                                // giữ luồng không chặn nếu decoder chậm tạm thời
+                            }
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+            drop(ff_fallback);
             clear_live_frame("1v1-local");
             core_prev.emit(
                 "call-local-video",
@@ -696,6 +713,19 @@ pub fn start_capture_to_with_preview(
         let cam_stop_prev = cam_stop.clone();
         std::thread::spawn(move || {
             let mut preview_dec = LiveVideoDecoder::new(false).ok();
+            let stop_local = Arc::new(AtomicBool::new(false));
+            let ff_fallback = if preview_dec.is_none() {
+                start_ffmpeg_mjpeg_pipe(
+                    core_prev.clone(),
+                    cid_prev.parse::<u64>().unwrap_or(0),
+                    Some((cid_prev.clone(), 0)),
+                    Some("grp-local"),
+                    stop_local.clone(),
+                    420,
+                )
+            } else {
+                None
+            };
             let mut last_prev = Instant::now() - Duration::from_secs(1);
             while !stop_prev.load(Ordering::Relaxed) && !cam_stop_prev.load(Ordering::Relaxed) {
                 match prev_rx.recv_timeout(Duration::from_millis(120)) {
@@ -724,12 +754,16 @@ pub fn start_capture_to_with_preview(
                                     }
                                 }
                             }
+                        } else if let Some(tx) = ff_fallback.as_ref() {
+                            let _ = tx.try_send((au, false));
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+            stop_local.store(true, Ordering::Relaxed);
+            drop(ff_fallback);
             clear_live_frame("grp-local");
             core_prev.emit(
                 "group-call-local-video",
@@ -985,60 +1019,111 @@ fn video_pipe_with_id(
         return Some(tx);
     }
 
-    // Fallback: `ffmpeg` với cờ độ trễ thấp (`-fflags nobuffer -flags low_delay -probesize 32`).
+    // Fallback đa nền tảng (Windows / máy chưa có `libavcodec` động): dùng `ffmpeg` với
+    // cờ tương thích FFmpeg 6/7/8/9 (`-flags low_delay -threads 1 -probesize 4096`, KHÔNG dùng
+    // `-fflags nobuffer` vốn khiến FFmpeg 7+ vứt khung đầu, bắt buộc `-pix_fmt yuvj420p -strict -1`
+    // để MJPEG không chết với `exit=234` trên YUV limited range) và tự chuyển `h264` ↔ `hevc`.
+    let max_dim: u32 = if extra.is_some() { 960 } else { 1280 };
+    start_ffmpeg_mjpeg_pipe(core, call_id, extra, None, stop, max_dim)
+}
+
+/// Tham số `ffmpeg` giải mã luồng Annex-B (`h264` hoặc `hevc`) ra luồng JPEG nối tiếp độ trễ thấp,
+/// tương thích cả FFmpeg 6, 7, 8, 9 trên Windows/macOS/Linux.
+pub(crate) fn ffmpeg_mjpeg_decode_args(hevc: bool, max_dim: u32) -> Vec<String> {
+    let codec_fmt = if hevc { "hevc" } else { "h264" };
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-threads".into(),
+        "1".into(),
+        "-probesize".into(),
+        "4096".into(),
+        "-analyzeduration".into(),
+        "0".into(),
+        "-f".into(),
+        codec_fmt.into(),
+        "-i".into(),
+        "-".into(),
+        "-fps_mode".into(),
+        "passthrough".into(),
+    ];
+    if max_dim > 0 {
+        args.push("-vf".into());
+        args.push(format!(
+            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
+        ));
+    } else {
+        args.push("-pix_fmt".into());
+        args.push("yuvj420p".into());
+    }
+    args.extend([
+        "-strict".into(),
+        "-1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "-q:v".into(),
+        "5".into(),
+        "-".into(),
+    ]);
+    args
+}
+
+fn spawn_ffmpeg_mjpeg_worker(
+    hevc: bool,
+    max_dim: u32,
+    core: Arc<AppCore>,
+    call_id: u64,
+    extra: Option<(String, u32)>,
+    local_slot: Option<&'static str>,
+    stop: Arc<AtomicBool>,
+) -> Option<(std::process::ChildStdin, Arc<AtomicBool>)> {
     let mut ff_cmd = Command::new(zalo_media::video::ffmpeg_executable());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
         ff_cmd.creation_flags(0x0800_0000);
     }
-    let mut child = ff_cmd
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "h264",
-            "-i",
-            "-",
-            "-f",
-            "mjpeg",
-            "-q:v",
-            "5",
-            "-",
-        ])
+    let args = ffmpeg_mjpeg_decode_args(hevc, max_dim);
+    let mut child = match ff_cmd
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let mut stdout = child.stdout.take()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(16);
-    std::thread::spawn(move || {
-        while let Ok((data, _hevc)) = rx.recv() {
-            if stdin.write_all(&data).is_err() {
-                break;
-            }
-            let _ = stdin.flush();
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[call-video] không khởi chạy được ffmpeg decoder ({}): {e}", if hevc { "hevc" } else { "h264" });
+            return None;
         }
-    });
+    };
+    let stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    let stderr = child.stderr.take();
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop_rd = worker_stop.clone();
+
+    if let Some(mut err_pipe) = stderr {
+        std::thread::spawn(move || {
+            let mut msg = String::new();
+            let _ = err_pipe.read_to_string(&mut msg);
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                eprintln!("[call-video] ffmpeg stderr: {trimmed}");
+            }
+        });
+    }
+
     std::thread::spawn(move || {
         let mut acc: Vec<u8> = Vec::new();
         let mut buf = [0u8; 16384];
         let mut last = Instant::now() - Duration::from_secs(1);
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !worker_stop_rd.load(Ordering::Relaxed) {
             let n = match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
@@ -1054,18 +1139,43 @@ fn video_pipe_with_id(
                 if soi > 0 {
                     acc.drain(..soi);
                 }
-                let Some(eoi) = acc.windows(2).position(|w| w == [0xFF, 0xD9]) else {
+                let Some(eoi) = acc[2..].windows(2).position(|w| w == [0xFF, 0xD9]).map(|p| p + 2) else {
                     break;
                 };
                 let end = eoi + 2;
                 let frame = acc[..end].to_vec();
                 acc.drain(..end);
-                if last.elapsed() < Duration::from_millis(40) {
+                if last.elapsed() < Duration::from_millis(33) {
                     continue;
                 }
                 last = Instant::now();
                 let (w, h) = jpeg_dimensions(&frame);
-                if let Some((cid, ssrc)) = &extra {
+                if let Some(slot) = local_slot {
+                    let seq = store_live_frame(slot, w, h, frame);
+                    if let Some((cid, _)) = &extra {
+                        core.emit(
+                            "group-call-local-video",
+                            json!({
+                                "call_id": cid,
+                                "slot": slot,
+                                "seq": seq,
+                                "width": w,
+                                "height": h,
+                            }),
+                        );
+                    } else {
+                        core.emit(
+                            "call-local-video",
+                            json!({
+                                "call_id": call_id,
+                                "slot": slot,
+                                "seq": seq,
+                                "width": w,
+                                "height": h,
+                            }),
+                        );
+                    }
+                } else if let Some((cid, ssrc)) = &extra {
                     let slot = format!("grp-{ssrc}");
                     let seq = store_live_frame(&slot, w, h, frame);
                     core.emit(
@@ -1093,6 +1203,64 @@ fn video_pipe_with_id(
                     );
                 }
             }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+
+    Some((stdin, worker_stop))
+}
+
+fn start_ffmpeg_mjpeg_pipe(
+    core: Arc<AppCore>,
+    call_id: u64,
+    extra: Option<(String, u32)>,
+    local_slot: Option<&'static str>,
+    stop: Arc<AtomicBool>,
+    max_dim: u32,
+) -> Option<SyncSender<(Vec<u8>, bool)>> {
+    let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(24);
+    std::thread::spawn(move || {
+        let mut active: Option<(bool, std::process::ChildStdin, Arc<AtomicBool>)> = None;
+        while !stop.load(Ordering::Relaxed) {
+            let (data, hevc) = match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(item) => item,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let need_spawn = match active.as_ref() {
+                Some((cur_hevc, _, _)) => *cur_hevc != hevc,
+                None => true,
+            };
+            if need_spawn {
+                if let Some((_, old_stdin, old_stop)) = active.take() {
+                    old_stop.store(true, Ordering::Relaxed);
+                    drop(old_stdin);
+                }
+                if let Some((stdin, wstop)) = spawn_ffmpeg_mjpeg_worker(
+                    hevc,
+                    max_dim,
+                    core.clone(),
+                    call_id,
+                    extra.clone(),
+                    local_slot,
+                    stop.clone(),
+                ) {
+                    active = Some((hevc, stdin, wstop));
+                } else {
+                    break;
+                }
+            }
+            if let Some((_, stdin, wstop)) = active.as_mut() {
+                if stdin.write_all(&data).is_err() || stdin.flush().is_err() {
+                    wstop.store(true, Ordering::Relaxed);
+                    active = None;
+                }
+            }
+        }
+        if let Some((_, old_stdin, old_stop)) = active.take() {
+            old_stop.store(true, Ordering::Relaxed);
+            drop(old_stdin);
         }
     });
     Some(tx)
@@ -1751,5 +1919,19 @@ mod tests {
         assert_eq!(mac_cams.len(), 1);
         assert_eq!(mac_cams[0].path, "0:none");
         assert_eq!(mac_cams[0].label, "FaceTime HD Camera");
+    }
+
+    #[test]
+    fn ffmpeg_mjpeg_decode_args_supports_h264_hevc_and_avoids_nobuffer_drop() {
+        let h264 = ffmpeg_mjpeg_decode_args(false, 1280);
+        assert!(h264.windows(2).any(|w| w == ["-f", "h264"]));
+        assert!(h264.windows(2).any(|w| w == ["-strict", "-1"]));
+        assert!(h264.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(h264.iter().any(|a| a.contains("yuvj420p")));
+        assert!(!h264.iter().any(|a| a == "nobuffer"));
+
+        let hevc = ffmpeg_mjpeg_decode_args(true, 960);
+        assert!(hevc.windows(2).any(|w| w == ["-f", "hevc"]));
+        assert!(hevc.iter().any(|a| a.contains("min(960,iw)")));
     }
 }

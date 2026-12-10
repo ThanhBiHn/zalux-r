@@ -69,6 +69,7 @@ struct MsgSession {
     released: bool,
     reprepared: bool,
     status_code: i64,
+    last_activity: Instant,
 }
 
 #[derive(Default)]
@@ -1155,11 +1156,14 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                         st.status_code = status;
                         if let Some(sess) = st.sessions.get_mut(sid) {
                             sess.status_code = status;
+                            if status == 4 {
+                                sess.last_activity = Instant::now();
+                            }
                         }
                         touch(&mut st);
                         let bulk = st.phase == "message"
                             && st.messages > 0
-                            && st.finished.len() >= 100;
+                            && (st.done_chunks > 0 || st.finished.len() >= 25);
                         (true, bulk)
                     }
                 };
@@ -1252,6 +1256,7 @@ fn mark_batch(core: &AppCore, mgr: &Arc<SyncManager>, batch: &core_sync::UploadB
     if let Ok(mut st) = mgr.lock() {
         if let Some(sess) = st.sessions.get_mut(&batch.sync_id) {
             sess.round_seen.insert(batch.idx);
+            sess.last_activity = Instant::now();
             if batch.is_last {
                 sess.round_last = Some(batch.idx);
             }
@@ -1478,21 +1483,18 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
                 active_sid,
                 st.batches,
                 st.phase == "message"
-                    && st.done_chunks > 0
                     && st.messages > 0
-                    && st.finished.len() >= 100,
+                    && (st.done_chunks > 0 || st.finished.len() >= 25),
             )
         };
         if !running {
             return;
         }
-        if idle.as_secs() >= 20 {
-            if reprepare_stalled_sessions(&core, &mgr).await {
-                tracked_sid.clear();
-                wakeup_count = 0;
-                last_wakeup = None;
-                continue;
-            }
+        if reprepare_stalled_sessions(&core, &mgr).await {
+            tracked_sid.clear();
+            wakeup_count = 0;
+            last_wakeup = None;
+            continue;
         }
         if can_finish_partial && idle.as_secs() >= 75 {
             complete_synced_so_far(&core, "tail_chunk_idle");
@@ -2463,6 +2465,7 @@ async fn dispatch_pending_message_chunks(
                     released: false,
                     reprepared: false,
                     status_code: 5,
+                    last_activity: Instant::now(),
                 },
             );
             st.session_order.push(sync_id.clone());
@@ -2507,54 +2510,91 @@ async fn dispatch_pending_message_chunks(
     Ok(())
 }
 
-/// Re-prepare đúng 1 lần cho các phiên tin nhắn bị rơi mất toàn bộ batch (0 batch nhận được
-/// sau >= 20s idle, thường xảy ra nếu WS ngắt/nối lại đúng ngay sau `CMD_SYNC_REQUEST` như CHUNK 4).
+/// Phát hiện và giải cứu các phiên tin nhắn bị đứng im (kể cả 0 batch lẫn nhận dở 1 phần rồi
+/// mất batch cuối gây treo ở ~31%):
+/// - Nếu còn lượt retry (`reprepare_attempts < 4`): giải phóng `sid` cũ và xếp lại đúng các
+///   hội thoại chưa xong vào `pending_chunks`.
+/// - Nếu đã hết lượt retry mà vẫn kẹt: bỏ qua phần kẹt (không đánh dấu `full_synced` trong DB)
+///   để mở khe chạy tiếp các chunk sau hoặc chốt hoàn tất các tin đã nhận.
 async fn reprepare_stalled_sessions(core: &Arc<AppCore>, mgr: &Arc<SyncManager>) -> bool {
-    let stalled: Vec<(String, u32, Vec<core_sync::SyncQuery>)> = {
+    let (stalled, should_finish_all): (Vec<(String, u32, usize, Vec<core_sync::SyncQuery>, bool)>, bool) = {
         let Ok(mut st) = mgr.lock() else {
             return false;
         };
-        if !st.running || st.phase != "message" || st.reprepare_attempts >= 2 {
+        if !st.running || st.phase != "message" {
             return false;
         }
         let finished = st.finished.clone();
         let order = st.session_order.clone();
         let mut out = Vec::new();
         for sid in &order {
+            let can_retry_more = st.reprepare_attempts < 4;
             if let Some(sess) = st.sessions.get_mut(sid) {
-                if !sess.done && !sess.reprepared && sess.round_seen.is_empty() {
-                    sess.reprepared = true;
-                    sess.done = true;
-                    sess.released = true;
-                    let remaining: Vec<core_sync::SyncQuery> = sess
-                        .queries
+                if sess.done {
+                    continue;
+                }
+                let stall_secs = if sess.status_code == 4 { 75 } else { 30 };
+                if sess.last_activity.elapsed() < Duration::from_secs(stall_secs) {
+                    continue;
+                }
+                let seen_cnt = sess.round_seen.len();
+                let chunk_idx = sess.chunk_idx;
+                let do_retry = !sess.reprepared && can_retry_more;
+                sess.reprepared = true;
+                sess.done = true;
+                sess.released = true;
+
+                let remaining: Vec<core_sync::SyncQuery> = if do_retry {
+                    sess.queries
                         .iter()
-                        .filter(|q| !finished.contains(&normalize_partition(&q.partition)))
+                        .filter(|q| {
+                            let key = normalize_partition(&q.partition);
+                            !finished.contains(&key)
+                                && sess.counts.get(&key).copied().unwrap_or(0) == 0
+                        })
                         .cloned()
-                        .collect();
-                    out.push((sid.clone(), sess.chunk_idx, remaining));
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                out.push((sid.clone(), chunk_idx, seen_cnt, remaining, do_retry));
+                if do_retry {
+                    st.reprepare_attempts += 1;
                 }
             }
         }
-        if !out.is_empty() {
-            st.reprepare_attempts += 1;
-            for (_, _, qs) in &out {
-                if !qs.is_empty() {
-                    st.pending_chunks.push_back(qs.clone());
+        if out.is_empty() {
+            return false;
+        }
+        for (sid, _, _, qs, do_retry) in &out {
+            if let Some(sess) = st.sessions.get(sid) {
+                let round_to = sess.round_to.clone();
+                let counts = sess.counts.clone();
+                let oldest = st.oldest.clone();
+                // Ghi nhận các partition đã nhận được dữ liệu để thanh tiến trình tăng trung thực.
+                for (k, _) in &round_to {
+                    if counts.get(k).copied().unwrap_or(0) > 0 || oldest.contains_key(k) {
+                        st.finished.insert(k.clone());
+                    }
                 }
             }
-            touch(&mut st);
+            if *do_retry && !qs.is_empty() {
+                st.pending_chunks.push_back(qs.clone());
+            } else {
+                st.done_chunks += 1;
+            }
         }
-        out
+        touch(&mut st);
+        let all_done_now = st.pending_chunks.is_empty() && st.sessions.values().all(|s| s.done);
+        emit(core, &st);
+        (out, all_done_now)
     };
-    if stalled.is_empty() {
-        return false;
-    }
-    for (sid, cidx, qs) in stalled {
+
+    for (sid, cidx, seen_cnt, qs, do_retry) in stalled {
         slog(
             core,
             format!(
-                "RE-PREPARE stalled CHUNK {cidx} sid={sid} (0 batches) -> retry {} convs",
+                "RECOVER stalled CHUNK {cidx} sid={sid} (seen={seen_cnt} batches, retry={do_retry}) -> requeue {} convs",
                 qs.len()
             ),
         );
@@ -2565,7 +2605,11 @@ async fn reprepare_stalled_sessions(core: &Arc<AppCore>, mgr: &Arc<SyncManager>)
         );
         let _ = ws_send_with_reconnect(core, mgr, core_sync::CMD_SYNC_RELEASE, 0, &rel.to_string()).await;
     }
-    let _ = dispatch_pending_message_chunks(core, mgr).await;
+    if should_finish_all {
+        complete_synced_so_far(core, "stalled_chunks_recovered");
+    } else {
+        let _ = dispatch_pending_message_chunks(core, mgr).await;
+    }
     true
 }
 

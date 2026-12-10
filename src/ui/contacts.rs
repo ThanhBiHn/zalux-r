@@ -2336,6 +2336,8 @@ pub struct CreateGroupModalView {
     name_input: Entity<InputState>,
     search_input: Entity<InputState>,
     selected: HashSet<String>,
+    list_state: ListState,
+    last_list_len: usize,
     was_open: bool,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -2383,6 +2385,8 @@ impl CreateGroupModalView {
             name_input,
             search_input,
             selected: HashSet::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
+            last_list_len: 0,
             was_open: false,
             last_lang: lang,
             _subscriptions: subs,
@@ -2457,70 +2461,90 @@ impl Render for CreateGroupModalView {
         let st_close_hdr = self.store.clone();
         let st_close_btn = self.store.clone();
 
-        let mut list = div()
-            .id("create-group-friend-list")
-            .max_h(px(280.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .py(px(20.0))
-                    .text_center()
-                    .text_size(px(12.5))
-                    .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Đang tải danh sách bạn bè…",
-                        "Loading friends list…",
-                    )),
-            );
+        let list: AnyElement = if rows.is_empty() {
+            div()
+                .id("create-group-friend-list")
+                .h(px(280.0))
+                .py(px(20.0))
+                .text_center()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Đang tải danh sách bạn bè…",
+                    "Loading friends list…",
+                ))
+                .into_any_element()
         } else {
-            for f in rows {
-                let is_on = self.selected.contains(&f.uid);
+            if self.last_list_len != rows.len() {
+                self.last_list_len = rows.len();
+                self.list_state.reset(rows.len());
+            }
+            let rows_rc = Rc::new(rows);
+            let selected_rc = Rc::new(self.selected.clone());
+            let store_item = self.store.clone();
+            let view_entity = cx.entity().clone();
+            let vlist = list(self.list_state.clone(), move |ix, _window, cx| {
+                let Some(f) = rows_rc.get(ix) else {
+                    return div().into_any_element();
+                };
+                let is_on = selected_rc.contains(&f.uid);
                 let uid_toggle = f.uid.clone();
                 let uid_key = f.uid.clone();
-                let av = render_avatar(&self.store, &f.avatar, &f.name, 34.0, f.online, pal, cx);
-                list = list.child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "cg-row-{uid_key}"
-                        ))))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(10.0))
-                        .bg(if is_on { pal.accent_soft } else { pal.surface2 })
-                        .cursor_pointer()
-                        .hover(move |s| {
-                            s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.selected.remove(&uid_toggle) {
-                                this.selected.insert(uid_toggle.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(checkbox_circle(is_on, pal))
-                        .child(av)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text)
-                                .truncate()
-                                .child(f.name.clone()),
-                        ),
-                );
-            }
-        }
+                let view_click = view_entity.clone();
+                let av = render_avatar(&store_item, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                div()
+                    .w_full()
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "cg-row-{uid_key}"
+                            ))))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(if is_on { pal.accent_soft } else { pal.surface2 })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
+                            })
+                            .on_click(move |_, _, cx| {
+                                let uid = uid_toggle.clone();
+                                view_click.update(cx, |this, cx| {
+                                    if !this.selected.remove(&uid) {
+                                        this.selected.insert(uid);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .child(checkbox_circle(is_on, pal))
+                            .child(av)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(f.name.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .size_full();
+            div()
+                .id("create-group-friend-list")
+                .h(px(280.0))
+                .w_full()
+                .overflow_hidden()
+                .child(vlist)
+                .into_any_element()
+        };
 
         let can_submit = count >= 2;
         let dialog = div()
@@ -2657,6 +2681,8 @@ pub struct InviteMembersModalView {
     store: Entity<AppStore>,
     search_input: Entity<InputState>,
     selected: HashSet<String>,
+    list_state: ListState,
+    last_list_len: usize,
     was_open: bool,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -2691,6 +2717,8 @@ impl InviteMembersModalView {
             store,
             search_input,
             selected: HashSet::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
+            last_list_len: 0,
             was_open: false,
             last_lang: lang,
             _subscriptions: subs,
@@ -2753,70 +2781,90 @@ impl Render for InviteMembersModalView {
         let st_close_hdr = self.store.clone();
         let st_close_btn = self.store.clone();
 
-        let mut list = div()
-            .id("invite-members-friend-list")
-            .max_h(px(300.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .py(px(20.0))
-                    .text_center()
-                    .text_size(px(12.5))
-                    .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Không còn bạn bè nào ngoài nhóm",
-                        "No other friends outside this group",
-                    )),
-            );
+        let list: AnyElement = if rows.is_empty() {
+            div()
+                .id("invite-members-friend-list")
+                .h(px(300.0))
+                .py(px(20.0))
+                .text_center()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Không còn bạn bè nào ngoài nhóm",
+                    "No other friends outside this group",
+                ))
+                .into_any_element()
         } else {
-            for f in rows {
-                let is_on = self.selected.contains(&f.uid);
+            if self.last_list_len != rows.len() {
+                self.last_list_len = rows.len();
+                self.list_state.reset(rows.len());
+            }
+            let rows_rc = Rc::new(rows);
+            let selected_rc = Rc::new(self.selected.clone());
+            let store_item = self.store.clone();
+            let view_entity = cx.entity().clone();
+            let vlist = list(self.list_state.clone(), move |ix, _window, cx| {
+                let Some(f) = rows_rc.get(ix) else {
+                    return div().into_any_element();
+                };
+                let is_on = selected_rc.contains(&f.uid);
                 let uid_toggle = f.uid.clone();
                 let uid_key = f.uid.clone();
-                let av = render_avatar(&self.store, &f.avatar, &f.name, 34.0, f.online, pal, cx);
-                list = list.child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "inv-row-{uid_key}"
-                        ))))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(10.0))
-                        .bg(if is_on { pal.accent_soft } else { pal.surface2 })
-                        .cursor_pointer()
-                        .hover(move |s| {
-                            s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.selected.remove(&uid_toggle) {
-                                this.selected.insert(uid_toggle.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(checkbox_circle(is_on, pal))
-                        .child(av)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text)
-                                .truncate()
-                                .child(f.name.clone()),
-                        ),
-                );
-            }
-        }
+                let view_click = view_entity.clone();
+                let av = render_avatar(&store_item, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                div()
+                    .w_full()
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "inv-row-{uid_key}"
+                            ))))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(if is_on { pal.accent_soft } else { pal.surface2 })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
+                            })
+                            .on_click(move |_, _, cx| {
+                                let uid = uid_toggle.clone();
+                                view_click.update(cx, |this, cx| {
+                                    if !this.selected.remove(&uid) {
+                                        this.selected.insert(uid);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .child(checkbox_circle(is_on, pal))
+                            .child(av)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(f.name.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .size_full();
+            div()
+                .id("invite-members-friend-list")
+                .h(px(300.0))
+                .w_full()
+                .overflow_hidden()
+                .child(vlist)
+                .into_any_element()
+        };
 
         let can_submit = count > 0 && !active_gid.is_empty();
         let dialog = div()

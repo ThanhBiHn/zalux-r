@@ -2468,6 +2468,8 @@ impl SettingsModalView {
 
         let st_auto = self.store.clone();
         let st_upd = self.store.clone();
+        let st_tray = self.store.clone();
+        let st_quit = self.store.clone();
 
         // Tầng 2: Khối gộp công tắc Hệ thống (1 khung, kẻ mảnh line_soft)
         let system_group = div()
@@ -2501,6 +2503,32 @@ impl SettingsModalView {
                 },
             ))
             .child(grouped_toggle_row(
+                "set-sys-minimize-tray",
+                IconKind::Bell,
+                t(
+                    lang,
+                    "Thu gọn xuống khay hệ thống khi bấm đóng",
+                    "Minimize to system tray when closing",
+                ),
+                t(
+                    lang,
+                    "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
+                    "Turn off to quit Zalux completely when closing the window",
+                ),
+                cfg.minimize_to_tray,
+                false,
+                true,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_tray,
+                        json!({ "minimize_to_tray": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ))
+            .child(grouped_toggle_row(
                 "set-sys-autocheck",
                 IconKind::RotateCw,
                 t(
@@ -2527,7 +2555,7 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt gọn dạng kbd chips
+        // Tầng 2b: Phím tắt gọn dạng kbd chips + nút Thoát Zalux rõ ràng
         let shortcuts_card = div()
             .w_full()
             .px(px(12.0))
@@ -2539,19 +2567,58 @@ impl SettingsModalView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(px(16.0))
+            .justify_between()
+            .gap_x(px(14.0))
             .gap_y(px(8.0))
-            .child(kbd_chip(
-                "Ctrl+Shift+P",
-                t(lang, "Thiết lập", "Settings"),
-                pal,
-            ))
-            .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
-            .child(kbd_chip(
-                "Ctrl+V",
-                t(lang, "Dán ảnh / tệp", "Paste media"),
-                pal,
-            ));
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(14.0))
+                    .gap_y(px(8.0))
+                    .child(kbd_chip(
+                        "Ctrl+Shift+P",
+                        t(lang, "Thiết lập", "Settings"),
+                        pal,
+                    ))
+                    .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
+                    .child(kbd_chip(
+                        "Ctrl+V",
+                        t(lang, "Dán ảnh / tệp", "Paste media"),
+                        pal,
+                    ))
+                    .child(kbd_chip(
+                        "Ctrl+Q",
+                        t(lang, "Thoát ứng dụng", "Quit app"),
+                        pal,
+                    )),
+            )
+            .child(
+                div()
+                    .id("set-sys-quit-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(11.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.10 }))
+                    .border_1()
+                    .border_color(hexa(0xf05d67, 0.35))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.danger)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hexa(0xf05d67, if pal.is_dark { 0.24 } else { 0.18 })))
+                    .on_click(move |_, _, cx| {
+                        st_quit.update(cx, |_, cx| {
+                            cx.emit(crate::app::AppEvent::QuitApp);
+                        });
+                    })
+                    .child(icon(IconKind::Logout, 13.0, pal.danger))
+                    .child(t(lang, "Thoát Zalux", "Quit Zalux")),
+            );
 
         // Tầng 3: Footer gọn — hàng link (3) nằm trên dòng disclaimer (4)
         let footer = div()

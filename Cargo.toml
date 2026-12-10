@@ -7,7 +7,7 @@ members = [
 
 [package]
 name = "zalux-r"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Zalux Rush - native desktop client for Zalo"
 license = "GPL-3.0-only"
@@ -46,12 +46,15 @@ notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16" }
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
 rfd = "0.17"
 notify-rust = "4.19.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16" }
+rfd = "0.17"
+notify-rust = "4.19.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

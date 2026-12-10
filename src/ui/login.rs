@@ -21,7 +21,7 @@ use crate::i18n::{Lang, t};
 use crate::system::SystemManager;
 use crate::ui::common::{action_btn, render_avatar};
 use crate::ui::icons::{IconKind, icon};
-use crate::ui::theme::{hex, hexa, palette, sync_gpui_component_theme};
+use crate::ui::theme::{hex, hexa, palette};
 
 fn decode_qr_image(
     store: &Entity<AppStore>,
@@ -58,7 +58,7 @@ fn decode_qr_image(
 }
 
 /// Dựng toàn bộ màn hình đăng nhập QR (400×640, tự căn giữa khi cửa sổ lớn hơn).
-pub fn render_login(store: &Entity<AppStore>, window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App) -> AnyElement {
     let (lang, theme_name, qr_raw, qr_busy, qr_name, qr_avatar, qr_msg, qr_err) = {
         let s = store.read(cx);
         (
@@ -72,7 +72,6 @@ pub fn render_login(store: &Entity<AppStore>, window: &mut Window, cx: &mut App)
             s.qr_err,
         )
     };
-    sync_gpui_component_theme(&theme_name, Some(window), cx);
     let pal = palette(&theme_name);
     let has_qr = qr_raw.is_some();
     let qr_render_img = qr_raw
@@ -163,8 +162,8 @@ pub fn render_login(store: &Entity<AppStore>, window: &mut Window, cx: &mut App)
                                 .text_color(pal.muted)
                                 .child(t(
                                     lang,
-                                    "Zalo trên Linux · bản gọn nhẹ",
-                                    "Zalo for Linux · lightweight client",
+                                    "Nhắn tin máy tính · thuần Rust",
+                                    "Desktop messaging · Pure Rust",
                                 )),
                         ),
                 ),

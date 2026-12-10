@@ -510,11 +510,12 @@ fn main() {
         app::updater_actions::start_background_update_check(store.clone(), cx);
         app::events::boot_session(store.clone(), cx);
 
-        // Mặc định đóng cửa sổ (nút X) luôn thu gọn xuống khay hệ thống; chỉ thoát hẳn khi người dùng
-        // chọn "Thoát" từ menu tray (`is_quitting()`), hoặc khi môi trường hoàn toàn không có tray.
+        // Mặc định đóng cửa sổ (nút X) thu gọn xuống khay hệ thống khi `minimize_to_tray` bật và
+        // môi trường có tray; thoát hẳn khi người dùng tắt tuỳ chọn đó, bấm Ctrl+Q hoặc chọn "Thoát".
         {
             let main_win_closed = main_win.clone();
             let reopening_closed = reopening_main.clone();
+            let store_closed = store.clone();
             cx.on_window_closed(move |cx, win_id| {
                 let mut guard = main_win_closed.borrow_mut();
                 if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
@@ -527,9 +528,10 @@ fn main() {
                     return;
                 }
 
-                if cx.windows().is_empty()
-                    && (system::is_quitting() || !system::SystemManager::tray_available())
-                {
+                let keep_in_tray = store_closed.read(cx).shell_settings.minimize_to_tray
+                    && system::SystemManager::tray_available();
+                if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
+                    system::mark_quitting();
                     cx.quit();
                 } else if cx.windows().is_empty() {
                     // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới

@@ -7,14 +7,15 @@
 //!   thanh tiến trình trực tiếp, nút Dừng giữa chừng và tổng kết Thành công / Lỗi.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, FontWeight, MouseButton, Render,
-    SharedString, Subscription, Window, div, px,
+    AnyElement, App, AsyncApp, Context, Entity, FontWeight, ListAlignment, ListState, MouseButton,
+    Render, SharedString, Subscription, Window, div, list, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -90,6 +91,8 @@ pub struct ContactManagerModalView {
     pending_confirm: Option<BatchAction>,
     progress: Option<QueueProgress>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    list_state: ListState,
+    last_list_len: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -150,6 +153,8 @@ impl ContactManagerModalView {
             pending_confirm: None,
             progress: None,
             cancel_flag: None,
+            list_state: ListState::new(0, ListAlignment::Top, px(640.0)),
+            last_list_len: 0,
             _subs: subs,
         }
     }
@@ -977,57 +982,60 @@ impl Render for ContactManagerModalView {
             )
             .when_some(label_row_opt, |el, lrow| el.child(lrow));
 
-        // --- Danh sách dòng cuộn được ---
-        let mut body = div()
-            .id("cm-scroll-list")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0));
-
-        if self.loading_stats && self.stats.is_empty() {
-            body = body.child(
-                div()
-                    .w_full()
-                    .py(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Đang phân tích lịch sử tương tác từ cơ sở dữ liệu…",
-                        "Analyzing interaction history from local database…",
-                    )),
-            );
+        // --- Danh sách dòng ảo hoá (chỉ render các dòng đang nhìn thấy, chống nhấp nháy avatar) ---
+        let body: AnyElement = if self.loading_stats && self.stats.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .py(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Đang phân tích lịch sử tương tác từ cơ sở dữ liệu…",
+                    "Analyzing interaction history from local database…",
+                ))
+                .into_any_element()
         } else if filtered.is_empty() {
-            body = body.child(
-                div()
-                    .w_full()
-                    .py(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Không có mục nào khớp bộ lọc hiện tại.",
-                        "No items match the current filter.",
-                    )),
-            );
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .py(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Không có mục nào khớp bộ lọc hiện tại.",
+                    "No items match the current filter.",
+                ))
+                .into_any_element()
         } else {
-            for (idx, row) in filtered.iter().enumerate() {
-                let checked = self.selected.contains(&row.id);
+            if self.last_list_len != filtered.len() {
+                self.last_list_len = filtered.len();
+                self.list_state.reset(filtered.len());
+            }
+            let rows_rc = Rc::new(filtered);
+            let selected_rc = Rc::new(self.selected.clone());
+            let store_item = self.store.clone();
+            let view_entity = cx.entity().clone();
+            let vlist = list(self.list_state.clone(), move |idx, _window, cx| {
+                let Some(row) = rows_rc.get(idx) else {
+                    return div().into_any_element();
+                };
+                let checked = selected_rc.contains(&row.id);
                 let rid_chk = row.id.clone();
                 let rid_chat = row.id.clone();
-                let st_chat = self.store.clone();
-                let st_info = self.store.clone();
+                let st_chat = store_item.clone();
+                let st_info = store_item.clone();
+                let view_click = view_entity.clone();
                 let row_is_group = row.is_group;
                 let info_member = api::GroupMember {
                     uid: row.id.clone(),
@@ -1038,7 +1046,7 @@ impl Render for ContactManagerModalView {
 
                 let av = if row.is_group {
                     render_group_avatar(
-                        &self.store,
+                        &store_item,
                         &row.avatar,
                         &row.name,
                         &row.member_avatars,
@@ -1050,7 +1058,7 @@ impl Render for ContactManagerModalView {
                     )
                 } else {
                     render_avatar(
-                        &self.store,
+                        &store_item,
                         &row.avatar,
                         &row.name,
                         38.0,
@@ -1146,89 +1154,126 @@ impl Render for ContactManagerModalView {
                 let row_bg = if checked { pal.accent_soft } else { pal.surface };
                 let row_border = if checked { pal.accent } else { pal.border };
 
-                body = body.child(
-                    div()
-                        .id(SharedString::from(format!("cm-row-{idx}-{}", row.id)))
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .bg(row_bg)
-                        .border_1()
-                        .border_color(row_border)
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .when(!busy, |el| {
-                            el.cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(if checked { pal.accent_soft } else { pal.surface2 })
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if this.selected.contains(&rid_chk) {
-                                        this.selected.remove(&rid_chk);
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .pb(px(6.0))
+                    .when(idx == 0, |el| el.pt(px(12.0)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("cm-row-{idx}-{}", row.id)))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(row_bg)
+                            .border_1()
+                            .border_color(row_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .when(!busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(if checked { pal.accent_soft } else { pal.surface2 })
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let rid = rid_chk.clone();
+                                        view_click.update(cx, |this, cx| {
+                                            if this.selected.contains(&rid) {
+                                                this.selected.remove(&rid);
+                                            } else {
+                                                this.selected.insert(rid);
+                                            }
+                                            this.pending_confirm = None;
+                                            cx.notify();
+                                        });
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .size(px(17.0))
+                                    .rounded(px(5.0))
+                                    .bg(if checked {
+                                        pal.accent
                                     } else {
-                                        this.selected.insert(rid_chk.clone());
-                                    }
-                                    this.pending_confirm = None;
-                                    cx.notify();
-                                }))
-                        })
-                        .child(
-                            div()
-                                .size(px(17.0))
-                                .rounded(px(5.0))
-                                .bg(if checked {
-                                    pal.accent
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .border_1()
-                                .border_color(if checked {
-                                    pal.accent
-                                } else {
-                                    pal.border_strong
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .when(checked, |el| {
-                                    el.child(icon(IconKind::Check, 12.0, pal.accent_ink))
-                                }),
-                        )
-                        .child(av)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(name_line)
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(if row.total_msgs == 0 {
-                                            hex(0xf59e0b)
-                                        } else {
-                                            pal.muted
-                                        })
-                                        .truncate()
-                                        .child(stat_line),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .flex_shrink_0()
-                                .when(!row_is_group, |el| {
-                                    el.child(
+                                        gpui::transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if checked {
+                                        pal.accent
+                                    } else {
+                                        pal.border_strong
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .when(checked, |el| {
+                                        el.child(icon(IconKind::Check, 12.0, pal.accent_ink))
+                                    }),
+                            )
+                            .child(av)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(name_line)
+                                    .child(
                                         div()
-                                            .id(SharedString::from(format!("cm-info-{idx}")))
+                                            .text_size(px(11.5))
+                                            .text_color(if row.total_msgs == 0 {
+                                                hex(0xf59e0b)
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .truncate()
+                                            .child(stat_line),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .when(!row_is_group, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("cm-info-{idx}")))
+                                                .size(px(28.0))
+                                                .rounded(px(7.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(pal.surface3))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(t(
+                                                        lang,
+                                                        "Xem thông tin",
+                                                        "View info",
+                                                    ))
+                                                    .build(w, cx)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    social_actions::open_person_card(
+                                                        st_info.clone(),
+                                                        info_member.clone(),
+                                                        cx,
+                                                    );
+                                                })
+                                                .child(icon(IconKind::Info, 14.5, pal.muted)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("cm-chat-{idx}")))
                                             .size(px(28.0))
                                             .rounded(px(7.0))
                                             .flex()
@@ -1237,53 +1282,39 @@ impl Render for ContactManagerModalView {
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(pal.surface3))
                                             .tooltip(move |w, cx| {
-                                                Tooltip::new(t(lang, "Xem thông tin", "View info"))
+                                                Tooltip::new(t(lang, "Mở hội thoại", "Open chat"))
                                                     .build(w, cx)
                                             })
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                social_actions::open_person_card(
-                                                    st_info.clone(),
-                                                    info_member.clone(),
+                                                st_chat.update(cx, |s, cx| {
+                                                    s.contact_manager_open = None;
+                                                    s.rail_tab = 0;
+                                                    cx.notify();
+                                                });
+                                                chat_actions::select_thread(
+                                                    st_chat.clone(),
+                                                    rid_chat.clone(),
                                                     cx,
                                                 );
                                             })
-                                            .child(icon(IconKind::Info, 14.5, pal.muted)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("cm-chat-{idx}")))
-                                        .size(px(28.0))
-                                        .rounded(px(7.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(pal.surface3))
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(t(lang, "Mở hội thoại", "Open chat"))
-                                                .build(w, cx)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            st_chat.update(cx, |s, cx| {
-                                                s.contact_manager_open = None;
-                                                s.rail_tab = 0;
-                                                cx.notify();
-                                            });
-                                            chat_actions::select_thread(
-                                                st_chat.clone(),
-                                                rid_chat.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .child(icon(IconKind::Chat, 14.5, pal.accent_fg)),
-                                ),
-                        ),
-                );
-            }
-        }
+                                            .child(icon(IconKind::Chat, 14.5, pal.accent_fg)),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .size_full();
+
+            div()
+                .id("cm-scroll-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(vlist)
+                .into_any_element()
+        };
 
         // --- Footer: Progress / Xác nhận / Nút hành động tuần tự ---
         let mut footer = div()
