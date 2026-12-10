@@ -2007,6 +2007,31 @@ pub fn sanitize_download_name(name: &str, url_path: &str) -> String {
     cut.trim_matches('.').to_string()
 }
 
+/// Tạo thư mục tạm mới với tên ngẫu nhiên (CSPRNG) bằng `create_dir` — lỗi nếu
+/// đã tồn tại, nên user khác trên máy không thể tạo trước để cài sẵn file — quyền
+/// 0700 trên Unix.
+pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let mut rnd = [0u8; 16];
+        getrandom::fill(&mut rnd).map_err(|e| format!("CSPRNG lỗi: {e}"))?;
+        let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = base.join(format!("{prefix}-{suffix}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("không tạo được thư mục tạm: {e}")),
+        }
+    }
+    Err("không tạo được thư mục tạm".into())
+}
+
 fn nonce() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
