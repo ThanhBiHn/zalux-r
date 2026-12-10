@@ -265,6 +265,30 @@ fn ec_target(name: &str) -> String {
     format!("target.object = \"{clean}\" node.dont-reconnect = true")
 }
 
+/// Thư mục riêng của user cho config PipeWire tạm: ưu tiên `$XDG_RUNTIME_DIR`
+/// (0700, chỉ user sở hữu), không có thì mới rơi về temp dir.
+#[cfg(target_os = "linux")]
+fn private_runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Tạo `path` độc quyền (`O_CREAT|O_EXCL`: không dùng lại / không đi theo file
+/// hay symlink có sẵn) với quyền 0600 rồi ghi `data`. Chặn user khác trên cùng
+/// máy tạo trước hoặc tráo file config mà `pipewire -c` sẽ nạp.
+#[cfg(target_os = "linux")]
+fn write_private_new_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)
+}
+
 struct EchoCancel {
     source: String,
     sink: String,
@@ -291,13 +315,13 @@ impl EchoCancel {
             );
             let source = format!("{tag}_source");
             let sink = format!("{tag}_sink");
-            let conf = std::env::temp_dir().join(format!("{tag}.conf"));
+            let conf = private_runtime_dir().join(format!("{tag}.conf"));
             let text = EC_CONFIG
                 .replace("@TAG@", &tag)
                 .replace("@MIC@", &ec_target(mic))
                 .replace("@SPEAKER@", &ec_target(speaker))
                 .replace("@NS@", if noise_suppression { "true" } else { "false" });
-            std::fs::write(&conf, text).ok()?;
+            write_private_new_file(&conf, text.as_bytes()).ok()?;
 
             let mut cmd = Command::new("pipewire");
             cmd.arg("-c")
