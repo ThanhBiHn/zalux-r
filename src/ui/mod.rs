@@ -754,7 +754,7 @@ impl Render for RootShell {
             root = root.child(m);
         }
         if let Some(m) = menu::render_side_context_menu(&self.store, window, cx) {
-            root = root.child(m);
+            root = root.child(gpui::deferred(m).with_priority(65));
         }
         if let Some(m) = menu::render_quick_react_bar(&self.store, window, cx) {
             root = root.child(gpui::deferred(m).with_priority(65));

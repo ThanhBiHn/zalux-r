@@ -3446,6 +3446,144 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     .detach();
 }
 
+/// Lưu ảnh/video/tệp/link vào Cloud (`My Documents`) từ Lightbox hoặc Info Panel theo ĐÚNG cơ chế
+/// chuột phải vào bong bóng chat:
+/// 1. Ưu tiên chuyển tiếp tin nhắn gốc qua `/api/message/forward` (từ `s.messages` hoặc tra SQLite theo
+///    `msg_id`/`cli_id`) để My Documents hiển thị đúng ảnh/video có preview, tức thì không phải upload lại.
+/// 2. Nếu không có tin nhắn gốc hoặc forward lỗi, fallback tải tạm + chuẩn hoá ảnh `.jxl` sang `.jpg`/`.png`
+///    rồi gửi qua `save_media_to_cloud` (vẫn là tin ảnh có preview thay vì tệp đính kèm).
+#[allow(clippy::too_many_arguments)]
+pub fn save_media_item_to_cloud_now(
+    store: Entity<AppStore>,
+    thread_id: String,
+    msg_id: String,
+    cli_id: String,
+    url: String,
+    name: String,
+    cx: &mut App,
+) {
+    let (logged_in, sess_gen, cloud_opt, active_tid, mem_idx) = {
+        let s = store.read(cx);
+        let eff_tid = if !thread_id.trim().is_empty() {
+            thread_id.trim().to_string()
+        } else {
+            s.active.clone().unwrap_or_default()
+        };
+        let mid = msg_id.trim();
+        let cid = cli_id.trim();
+        let clean_url = url.trim();
+        let mem_idx = if s.active.as_deref() == Some(eff_tid.as_str()) {
+            s.messages.iter().position(|m| {
+                (!mid.is_empty() && m.id == mid)
+                    || (!cid.is_empty() && m.cli_id == cid)
+                    || (!clean_url.is_empty()
+                        && m.attachment.as_ref().is_some_and(|a| {
+                            a.url == clean_url || a.href == clean_url || a.thumb == clean_url
+                        }))
+            })
+        } else {
+            None
+        };
+        (s.logged_in, s.session_gen, resolve_cloud_id(s), eff_tid, mem_idx)
+    };
+    if !logged_in {
+        return;
+    }
+    let Some(cloud_id) = cloud_opt else {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Chưa tìm thấy hội thoại Cloud / My Documents",
+                "Cloud / My Documents chat not found",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    };
+
+    // Đường chuẩn 1: tin nhắn gốc đang nằm trong `s.messages` → dùng thẳng `forward_many_now` giống chuột phải ở chat!
+    if let Some(idx) = mem_idx {
+        forward_many_now(store, idx, vec![cloud_id], String::new(), cx);
+        return;
+    }
+
+    let mid = msg_id.trim().to_string();
+    let cid = cli_id.trim().to_string();
+    let clean_url = url.trim().to_string();
+    if active_tid.is_empty() || (mid.is_empty() && cid.is_empty()) {
+        save_url_to_cloud_now(store, clean_url, name, cx);
+        return;
+    }
+
+    // Đường chuẩn 2: tin cũ chưa nạp vào RAM (vd mở từ kho Ảnh/Video/Tệp trong Info Panel)
+    // → tìm tin gốc từ SQLite và gọi `forward_message`, fallback `save_media_to_cloud` nếu cần.
+    store.update(cx, |s, cx| {
+        let msg = i18n::t(
+            s.lang(),
+            "Đang lưu vào My Documents…",
+            "Saving to My Documents…",
+        );
+        s.show_toast(msg, false, cx);
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid_bg = cloud_id.clone();
+        let tid_bg = active_tid.clone();
+        let res = spawn_bg(async move {
+            match api::forward_msg_by_id_to_cloud(&tid_bg, &mid, &cid, &cid_bg).await {
+                Ok(()) => Ok(()),
+                Err(_) if !clean_url.is_empty() => {
+                    api::save_media_to_cloud(&cid_bg, &clean_url, &name).await
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let state = cx.update(|cx| {
+            let s = store.read(cx);
+            (
+                s.logged_in && s.session_gen == sess_gen,
+                s.active.as_deref() == Some(cloud_id.as_str()),
+            )
+        });
+        if !state.0 {
+            return;
+        }
+        match res {
+            Ok(()) => {
+                api::invalidate_thread_msg_cache(&cloud_id);
+                if state.1 {
+                    reload_chat_async(store.clone(), cloud_id, cx).await;
+                }
+                load_threads_async(store.clone(), cx).await;
+                store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    let msg = i18n::t(
+                        s.lang(),
+                        "Đã lưu vào My Documents (Cloud)",
+                        "Saved to My Documents (Cloud)",
+                    );
+                    s.show_toast(msg, false, cx);
+                });
+            }
+            Err(e) => {
+                store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    let prefix = i18n::t(s.lang(), "Lưu vào Cloud lỗi", "Failed to save to Cloud");
+                    s.show_toast(format!("{prefix}: {e}"), true, cx);
+                });
+            }
+        }
+    })
+    .detach();
+}
+
 pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
     let (logged_in, sess_gen, cloud_opt) = {
         let s = store.read(cx);
@@ -5597,8 +5735,13 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
         } else {
             Vec::new()
         };
-        let (items, index) =
+        let (mut items, index) =
             crate::app::store::build_lightbox_gallery(&cached_media, &s.messages, &clicked);
+        for it in &mut items {
+            if it.thread_id.is_empty() {
+                it.thread_id = active_tid.clone();
+            }
+        }
         s.close_popovers();
         s.hovered_msg_idx = None;
         s.lightbox = Some(LightboxState { items, index });
@@ -5628,11 +5771,16 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
                 }
                 if let Some(lb) = s.lightbox.clone() {
                     if let Some(cur_item) = lb.items.get(lb.index).cloned() {
-                        let (merged, new_idx) = crate::app::store::build_lightbox_gallery(
+                        let (mut merged, new_idx) = crate::app::store::build_lightbox_gallery(
                             &full_media.photos,
                             &s.messages,
                             &cur_item,
                         );
+                        for it in &mut merged {
+                            if it.thread_id.is_empty() {
+                                it.thread_id = active_tid.clone();
+                            }
+                        }
                         if merged.len() > lb.items.len() {
                             s.lightbox = Some(LightboxState {
                                 items: merged,

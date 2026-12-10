@@ -1769,6 +1769,14 @@ impl SyncProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideMediaKind {
+    Photo,
+    Video,
+    File,
+    Link,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SideCtxTarget {
     Poll {
@@ -1788,6 +1796,19 @@ pub enum SideCtxTarget {
         ts: i64,
         sender: String,
         title: String,
+    },
+    /// Menu chuột phải giản lược dùng chung cho Ảnh / Video / Tệp / Link ở Info Panel & Lightbox.
+    MediaItem {
+        kind: SideMediaKind,
+        url: String,
+        thumb: String,
+        title: String,
+        local_path: String,
+        thread_id: String,
+        msg_id: String,
+        cli_id: String,
+        ts: i64,
+        from_lightbox: bool,
     },
 }
 
@@ -1960,6 +1981,7 @@ pub struct LightboxItem {
     pub thread_id: String,
     pub msg_id: String,
     pub cli_id: String,
+    pub ts: i64,
 }
 
 impl LightboxItem {
@@ -1972,6 +1994,7 @@ impl LightboxItem {
             thread_id: String::new(),
             msg_id: String::new(),
             cli_id: String::new(),
+            ts: 0,
         }
     }
 
@@ -1991,6 +2014,7 @@ impl LightboxItem {
             thread_id: String::new(),
             msg_id: String::new(),
             cli_id: String::new(),
+            ts: 0,
         }
     }
 }

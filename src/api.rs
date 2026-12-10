@@ -356,6 +356,8 @@ pub struct MediaPhoto {
     pub href: String,
     pub kind: String,
     pub ts: i64,
+    pub msg_id: String,
+    pub cli_id: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -368,6 +370,8 @@ pub struct MediaFile {
     pub ext: String,
     pub synced: bool,
     pub local_path: String,
+    pub msg_id: String,
+    pub cli_id: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -377,6 +381,8 @@ pub struct MediaLink {
     pub host: String,
     pub thumb: String,
     pub ts: i64,
+    pub msg_id: String,
+    pub cli_id: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -3286,6 +3292,24 @@ pub async fn forward_many(
     res
 }
 
+/// Chuyển tiếp tin nhắn gốc (tìm từ SQLite theo `msg_id`/`cli_id`) sang Cloud (`My Documents`)
+/// để giữ nguyên preview ảnh/video/tệp giống thao tác chuột phải trong khung chat.
+pub async fn forward_msg_by_id_to_cloud(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    cloud_id: &str,
+) -> Result<(), String> {
+    let res = core()
+        .forward_message_by_id_to_cloud(tid, msg_id, cli_id, cloud_id)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(cloud_id);
+    }
+    res
+}
+
 /// Lưu trực tiếp 1 URL ảnh / video / tệp vào Cloud (`My Documents`) thông qua tải tạm + `send_file`.
 pub async fn save_media_to_cloud(cloud_id: &str, url: &str, filename: &str) -> Result<(), String> {
     let res = core()
@@ -5135,6 +5159,8 @@ pub async fn media(tid: &str) -> Media {
             href: str_of(p, "href"),
             kind: str_of(p, "type"),
             ts: num_of(p, "ts"),
+            msg_id: str_of(p, "msg_id"),
+            cli_id: str_of(p, "cli_id"),
         })
         .collect();
     let files = arr_of(&v, "files")
@@ -5148,6 +5174,8 @@ pub async fn media(tid: &str) -> Media {
             ext: str_of(f, "ext"),
             synced: bool_of(f, "synced"),
             local_path: str_of(f, "local_path"),
+            msg_id: str_of(f, "msg_id"),
+            cli_id: str_of(f, "cli_id"),
         })
         .collect();
     let links = arr_of(&v, "links")
@@ -5158,6 +5186,8 @@ pub async fn media(tid: &str) -> Media {
             host: str_of(l, "host"),
             thumb: str_of(l, "thumb"),
             ts: num_of(l, "ts"),
+            msg_id: str_of(l, "msg_id"),
+            cli_id: str_of(l, "cli_id"),
         })
         .collect();
     let media = Media { photos, files, links };

@@ -18,8 +18,8 @@ use gpui::{
 
 use crate::api;
 use crate::app::{
-    AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, chat_actions,
-    social_actions, spawn_bg,
+    AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
+    chat_actions, social_actions, spawn_bg,
 };
 use crate::i18n::t;
 use crate::ui::common::{
@@ -27,6 +27,7 @@ use crate::ui::common::{
     person_needs_profile_fetch, render_avatar, resolve_person_identity,
 };
 use crate::ui::icons::{IconKind, icon};
+use crate::ui::media as m;
 use crate::ui::reaction::render_reaction_glyph_for_store;
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
@@ -1570,6 +1571,33 @@ pub fn render_side_context_menu(
                 (3, 1)
             }
         }
+        SideCtxTarget::MediaItem {
+            kind,
+            url,
+            local_path,
+            msg_id,
+            cli_id,
+            ts,
+            ..
+        } => {
+            let mut cnt = 0usize;
+            if !msg_id.is_empty() || !cli_id.is_empty() || *ts > 0 {
+                cnt += 1;
+            }
+            if !url.is_empty() {
+                cnt += 1; // Sao chép ảnh / Sao chép liên kết
+            }
+            if !url.is_empty() || !msg_id.is_empty() || !cli_id.is_empty() {
+                cnt += 1; // Lưu vào Cloud
+            }
+            if *kind != SideMediaKind::Link && !url.is_empty() {
+                cnt += 1; // Lưu về máy
+            }
+            if !url.is_empty() || !local_path.is_empty() {
+                cnt += 1; // Mở ngoài
+            }
+            (cnt.max(1), 0)
+        }
     };
     let mh = menu_h(item_cnt, sep_cnt);
     let (mx, my) = clamp_popover_pos(menu.x + 2.0, menu.y + 2.0, mw, mh, vp);
@@ -1800,6 +1828,187 @@ pub fn render_side_context_menu(
                     move |_, cx| {
                         close_side_menu(&st3, cx);
                         social_actions::unpin_msg_now(st3.clone(), id.clone(), cx);
+                    },
+                ));
+            }
+        }
+        SideCtxTarget::MediaItem {
+            kind,
+            url,
+            thumb: _,
+            title,
+            local_path,
+            thread_id,
+            msg_id,
+            cli_id,
+            ts,
+            from_lightbox,
+        } => {
+            let kind_hint = match kind {
+                SideMediaKind::Photo => "image",
+                SideMediaKind::Video => "video",
+                SideMediaKind::File => "file",
+                SideMediaKind::Link => "link",
+            };
+            let name_hint = m::file_name_hint(kind_hint, &title, &url);
+
+            // 1. Nhảy tới tin nhắn gốc (tự đóng Lightbox nếu đang xem toàn màn hình)
+            if !msg_id.is_empty() || !cli_id.is_empty() || ts > 0 {
+                let st_jump = store.clone();
+                let mid_j = msg_id.clone();
+                let cid_j = cli_id.clone();
+                panel = panel.child(ctx_row(
+                    "sctx-media-jump",
+                    IconKind::Search,
+                    t(lang, "Đi tới tin nhắn gốc", "Jump to message"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    None,
+                    move |_, cx| {
+                        st_jump.update(cx, |s, cx| {
+                            s.side_ctx = None;
+                            if from_lightbox {
+                                s.lightbox = None;
+                            }
+                            cx.notify();
+                        });
+                        chat_actions::jump_to(st_jump.clone(), mid_j.clone(), cid_j.clone(), ts, cx);
+                    },
+                ));
+            }
+
+            // 2. Sao chép ảnh (với ảnh) hoặc Sao chép liên kết (với video/tệp/link)
+            if !url.is_empty() {
+                let st_copy = store.clone();
+                let url_copy = url.clone();
+                if kind == SideMediaKind::Photo {
+                    let rot = m::rot_get(&store.read(cx).media_rot, &url_copy);
+                    panel = panel.child(ctx_row(
+                        "sctx-media-copy-img",
+                        IconKind::Copy,
+                        t(lang, "Sao chép ảnh", "Copy image"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_side_menu(&st_copy, cx);
+                            chat_actions::copy_image_url_now(
+                                st_copy.clone(),
+                                url_copy.clone(),
+                                rot,
+                                cx,
+                            );
+                        },
+                    ));
+                } else {
+                    panel = panel.child(ctx_row(
+                        "sctx-media-copy-link",
+                        IconKind::Copy,
+                        t(lang, "Sao chép liên kết", "Copy link"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_side_menu(&st_copy, cx);
+                            chat_actions::copy_text(st_copy.clone(), url_copy.clone(), cx);
+                        },
+                    ));
+                }
+            }
+
+            // 3. Lưu vào Cloud (My Documents) — dùng cùng cơ chế forward tin gốc như chuột phải ở chat
+            if !url.is_empty() || !msg_id.is_empty() || !cli_id.is_empty() {
+                let st_cloud = store.clone();
+                let tid_c = thread_id.clone();
+                let mid_c = msg_id.clone();
+                let cid_c = cli_id.clone();
+                let url_c = url.clone();
+                let name_c = name_hint.clone();
+                panel = panel.child(ctx_row(
+                    "sctx-media-cloud",
+                    IconKind::Cloud,
+                    t(lang, "Lưu vào Cloud (My Documents)", "Save to My Documents"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    None,
+                    move |_, cx| {
+                        close_side_menu(&st_cloud, cx);
+                        chat_actions::save_media_item_to_cloud_now(
+                            st_cloud.clone(),
+                            tid_c.clone(),
+                            mid_c.clone(),
+                            cid_c.clone(),
+                            url_c.clone(),
+                            name_c.clone(),
+                            cx,
+                        );
+                    },
+                ));
+            }
+
+            // 4. Lưu về máy… (với Ảnh / Video / Tệp)
+            if kind != SideMediaKind::Link && !url.is_empty() {
+                let st_dl = store.clone();
+                let url_dl = url.clone();
+                let name_dl = name_hint.clone();
+                panel = panel.child(ctx_row(
+                    "sctx-media-download",
+                    IconKind::Download,
+                    t(lang, "Lưu về máy…", "Save as…"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    None,
+                    move |_, cx| {
+                        close_side_menu(&st_dl, cx);
+                        chat_actions::download_file_save_as(
+                            st_dl.clone(),
+                            url_dl.clone(),
+                            name_dl.clone(),
+                            cx,
+                        );
+                    },
+                ));
+            }
+
+            // 5. Mở bằng ứng dụng ngoài
+            if !url.is_empty() || !local_path.is_empty() {
+                let st_open = store.clone();
+                let url_open = url;
+                let lp_open = local_path;
+                let name_open = name_hint;
+                panel = panel.child(ctx_row(
+                    "sctx-media-open",
+                    IconKind::ExternalLink,
+                    t(lang, "Mở bằng ứng dụng ngoài", "Open externally"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    None,
+                    move |_, cx| {
+                        close_side_menu(&st_open, cx);
+                        if kind == SideMediaKind::File {
+                            chat_actions::open_or_download_file(
+                                st_open.clone(),
+                                url_open.clone(),
+                                name_open.clone(),
+                                lp_open.clone(),
+                                true,
+                                cx,
+                            );
+                        } else if !url_open.is_empty() {
+                            crate::app::open_external(&url_open);
+                        }
                     },
                 ));
             }

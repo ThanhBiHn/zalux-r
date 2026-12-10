@@ -65,6 +65,10 @@ struct MsgSession {
     counts: HashMap<String, u64>,
     round_last: Option<i64>,
     round_seen: HashSet<i64>,
+    /// Số batch của `syncId` này đã nhận qua WS và đang nằm trong hàng đợi xử lý cục bộ.
+    queued_batches: usize,
+    /// Đã nhận batch mang cờ `is_last=true` qua WS (điện thoại đã đẩy đủ, chỉ chờ worker ghi DB).
+    received_last: bool,
     done: bool,
     released: bool,
     reprepared: bool,
@@ -482,7 +486,11 @@ fn fail(core: &AppCore, msg: &str) {
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
     };
-    core.db.shrink_memory();
+    let db_res = core.db.clone();
+    std::thread::spawn(move || {
+        db_res.resume_fts5_after_bulk_sync();
+        db_res.shrink_memory();
+    });
 }
 
 /// Hoàn tất an toàn phần đã đồng bộ khi đã nhận đủ dữ liệu gần nhất (>= 100 hội thoại)
@@ -531,7 +539,7 @@ fn complete_synced_so_far(core: &AppCore, reason: &str) {
         let _ = tokio::task::spawn_blocking(move || {
             if core_chk.check_session_guard(&guard_chk) {
                 let _ = db_rep.repair_synced_message_labels();
-                db_rep.run_pragma_optimize();
+                db_rep.resume_fts5_after_bulk_sync();
                 db_rep.shrink_memory();
             }
         })
@@ -1069,7 +1077,11 @@ pub async fn cancel(core: &AppCore) -> Result<(), String> {
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
     }
-    core.db.shrink_memory();
+    let db_res = core.db.clone();
+    std::thread::spawn(move || {
+        db_res.resume_fts5_after_bulk_sync();
+        db_res.shrink_memory();
+    });
     Ok(())
 }
 
@@ -1100,7 +1112,11 @@ pub fn force_stop(core: &AppCore) {
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
     };
-    core.db.shrink_memory();
+    let db_res = core.db.clone();
+    std::thread::spawn(move || {
+        db_res.resume_fts5_after_bulk_sync();
+        db_res.shrink_memory();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,6 +1223,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
             }
             "upload_batch" => {
                 let sid = data.get("syncId").and_then(|x| x.as_str()).unwrap_or("");
+                let batch = core_sync::parse_upload_batch(&data);
                 {
                     let Ok(mut st) = mgr.lock() else { return };
                     let is_known = st.sync_id == sid || st.sessions.contains_key(sid);
@@ -1214,8 +1231,14 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                         continue;
                     }
                     touch(&mut st);
+                    if let Some(sess) = st.sessions.get_mut(sid) {
+                        sess.last_activity = Instant::now();
+                        sess.queued_batches = sess.queued_batches.saturating_add(1);
+                        if batch.is_last {
+                            sess.received_last = true;
+                        }
+                    }
                 }
-                let batch = core_sync::parse_upload_batch(&data);
                 slog(
                     core,
                     format!(
@@ -1252,13 +1275,24 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
 // ---------------------------------------------------------------------------
 
 
+fn finish_queued_batch(mgr: &Arc<SyncManager>, sid: &str) {
+    if let Ok(mut st) = mgr.lock() {
+        if let Some(sess) = st.sessions.get_mut(sid) {
+            sess.queued_batches = sess.queued_batches.saturating_sub(1);
+            sess.last_activity = Instant::now();
+        }
+    }
+}
+
 fn mark_batch(core: &AppCore, mgr: &Arc<SyncManager>, batch: &core_sync::UploadBatch) {
     if let Ok(mut st) = mgr.lock() {
         if let Some(sess) = st.sessions.get_mut(&batch.sync_id) {
             sess.round_seen.insert(batch.idx);
+            sess.queued_batches = sess.queued_batches.saturating_sub(1);
             sess.last_activity = Instant::now();
             if batch.is_last {
                 sess.round_last = Some(batch.idx);
+                sess.received_last = true;
             }
         } else {
             st.round_seen.insert(batch.idx);
@@ -1400,10 +1434,12 @@ async fn worker(
                     })
                     .unwrap_or((false, false, false));
                 if !valid {
+                    finish_queued_batch(&mgr, &batch.sync_id);
                     slog(&core, format!("SKIP stale batch sync_id={}", batch.sync_id));
                     continue;
                 }
                 if seen {
+                    finish_queued_batch(&mgr, &batch.sync_id);
                     slog(
                         &core,
                         format!("SKIP duplicate batch sid={} idx={}", batch.sync_id, batch.idx),
@@ -1836,6 +1872,7 @@ async fn process_batch(
                     if !core_chk.check_session_guard(&guard_chk) {
                         break;
                     }
+                    let t_save = Instant::now();
                     let n = db.save_sync_partition_batch(&thread, &rows, conv_upd.as_ref());
                     let pkey = normalize_partition(&part_id);
                     db.upsert_sync_watermark(
@@ -1845,7 +1882,8 @@ async fn process_batch(
                         max_ts.unwrap_or(0),
                         false,
                     );
-                    out.push((part_id, msg_len, min_ts, n));
+                    let save_ms = t_save.elapsed().as_millis();
+                    out.push((part_id, msg_len, min_ts, n, save_ms));
                 }
                 out
             })
@@ -1857,13 +1895,13 @@ async fn process_batch(
             }
 
             let mut stats_updates = Vec::with_capacity(results.len());
-            for (part_id, msg_len, min_ts, n) in results {
+            for (part_id, msg_len, min_ts, n, save_ms) in results {
                 saved += n;
                 let key = normalize_partition(&part_id);
                 stats_updates.push((key, msg_len as u64, min_ts));
                 slog(
                     core,
-                    format!("PART partition={part_id} msgs={msg_len} saved={n}"),
+                    format!("PART partition={part_id} msgs={msg_len} saved={n} save_ms={save_ms}"),
                 );
             }
             if let Ok(mut st) = mgr.lock() {
@@ -2368,6 +2406,12 @@ async fn start_message_pipeline(core: &Arc<AppCore>, mgr: &Arc<SyncManager>) -> 
         slog(core, "ALL DONE (no queries / up-to-date)");
         return Ok(());
     }
+    // Tạm hoãn trigger FTS5 sống trong lúc đồng bộ hàng loạt nhiều tin để giữ tốc độ ghi ~50–100ms/2000 tin;
+    // sau khi sync xong/huỷ sẽ chạy ANALYZE + backfill FTS5 nhẹ ở nền.
+    if full_cnt > 0 || chunks.len() > 1 {
+        let db_pause = core.db.clone();
+        let _ = tokio::task::spawn_blocking(move || db_pause.pause_fts5_for_bulk_sync()).await;
+    }
     dispatch_pending_message_chunks(core, mgr).await
 }
 
@@ -2461,6 +2505,8 @@ async fn dispatch_pending_message_chunks(
                     counts: HashMap::new(),
                     round_last: None,
                     round_seen: HashSet::new(),
+                    queued_batches: 0,
+                    received_last: false,
                     done: false,
                     released: false,
                     reprepared: false,
@@ -2528,12 +2574,14 @@ async fn reprepare_stalled_sessions(core: &Arc<AppCore>, mgr: &Arc<SyncManager>)
         let order = st.session_order.clone();
         let mut out = Vec::new();
         for sid in &order {
-            let can_retry_more = st.reprepare_attempts < 4;
+            // Mỗi chunk tự có cờ `sess.reprepared` (tối đa 1 lần retry/chunk); giữ trần toàn cục rộng
+            // (24 lần) để 1 vài chunk chậm không bao giờ đốt hết lượt khiến các chunk sau bị bỏ rơi.
+            let can_retry_more = st.reprepare_attempts < 24;
             if let Some(sess) = st.sessions.get_mut(sid) {
-                if sess.done {
+                if sess.done || sess.queued_batches > 0 || sess.received_last {
                     continue;
                 }
-                let stall_secs = if sess.status_code == 4 { 75 } else { 30 };
+                let stall_secs = if sess.status_code == 4 { 90 } else { 45 };
                 if sess.last_activity.elapsed() < Duration::from_secs(stall_secs) {
                     continue;
                 }
@@ -2721,7 +2769,7 @@ async fn on_message_session_finished(
             let _ = tokio::task::spawn_blocking(move || {
                 if core_chk.check_session_guard(&guard_chk) {
                     let _ = db_rep.repair_synced_message_labels();
-                    db_rep.run_pragma_optimize();
+                    db_rep.resume_fts5_after_bulk_sync();
                     db_rep.shrink_memory();
                 }
             })

@@ -20,7 +20,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use crate::api;
 use crate::app::{
     AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, SideCtxMenu, SideCtxTarget,
-    call_actions, chat_actions, social_actions, spawn_bg,
+    SideMediaKind, call_actions, chat_actions, social_actions, spawn_bg,
 };
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
@@ -183,6 +183,8 @@ fn collect_all_links(media: &api::Media, messages: &[api::Message]) -> Vec<api::
                 host,
                 thumb: String::new(),
                 ts: 0,
+                msg_id: String::new(),
+                cli_id: String::new(),
             });
         }
     }
@@ -631,8 +633,17 @@ impl InfoPanelView {
                     ms.preview.clone()
                 };
                 let is_vid = is_video_media(&p.kind, &p.url, &p.href, ms.video);
-                let clicked = LightboxItem::media(ms.full, preview.clone(), is_vid);
+                let mut clicked = LightboxItem::media(ms.full.clone(), preview.clone(), is_vid);
+                clicked.msg_id = p.msg_id.clone();
+                clicked.cli_id = p.cli_id.clone();
+                clicked.ts = p.ts;
                 let st_lb = self.store.clone();
+                let st_rctx = self.store.clone();
+                let ctx_url = ms.full;
+                let ctx_thumb = preview.clone();
+                let ctx_mid = p.msg_id.clone();
+                let ctx_cid = p.cli_id.clone();
+                let ctx_ts = p.ts;
 
                 let mut cell = div()
                     .id(SharedString::from(format!("info-ph-{idx}")))
@@ -643,6 +654,40 @@ impl InfoPanelView {
                     .overflow_hidden()
                     .bg(pal.surface2)
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let x = f32::from(ev.position.x) as f64;
+                        let y = f32::from(ev.position.y) as f64;
+                        let u = ctx_url.clone();
+                        let th = ctx_thumb.clone();
+                        let mid = ctx_mid.clone();
+                        let cid = ctx_cid.clone();
+                        st_rctx.update(cx, |s, cx| {
+                            let tid = s.active.clone().unwrap_or_default();
+                            s.close_popovers();
+                            s.side_ctx = Some(SideCtxMenu {
+                                target: SideCtxTarget::MediaItem {
+                                    kind: if is_vid {
+                                        SideMediaKind::Video
+                                    } else {
+                                        SideMediaKind::Photo
+                                    },
+                                    url: u,
+                                    thumb: th,
+                                    title: String::new(),
+                                    local_path: String::new(),
+                                    thread_id: tid,
+                                    msg_id: mid,
+                                    cli_id: cid,
+                                    ts: ctx_ts,
+                                    from_lightbox: false,
+                                },
+                                x,
+                                y,
+                            });
+                            cx.notify();
+                        });
+                    })
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         chat_actions::open_media_lightbox(st_lb.clone(), clicked.clone(), cx);
@@ -738,10 +783,20 @@ impl InfoPanelView {
         let st_cloud = self.store.clone();
         let url_cloud = f.href.clone();
         let name_cloud = name_hint.clone();
+        let mid_cloud = f.msg_id.clone();
+        let cid_cloud = f.cli_id.clone();
 
         let st_dl = self.store.clone();
         let url_dl = f.href.clone();
-        let name_dl = name_hint;
+        let name_dl = name_hint.clone();
+
+        let st_rctx = self.store.clone();
+        let url_rctx = f.href.clone();
+        let title_rctx = name_hint;
+        let local_rctx = local_p;
+        let mid_rctx = f.msg_id.clone();
+        let cid_rctx = f.cli_id.clone();
+        let ts_rctx = f.ts;
 
         let mut meta_sub = div()
             .flex()
@@ -778,8 +833,11 @@ impl InfoPanelView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        chat_actions::save_url_to_cloud_now(
+                        chat_actions::save_media_item_to_cloud_now(
                             st_cloud.clone(),
+                            String::new(),
+                            mid_cloud.clone(),
+                            cid_cloud.clone(),
                             url_cloud.clone(),
                             name_cloud.clone(),
                             cx,
@@ -835,6 +893,37 @@ impl InfoPanelView {
             .gap(px(9.0))
             .cursor_pointer()
             .hover(move |s| s.bg(pal.surface3))
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                let u = url_rctx.clone();
+                let ti = title_rctx.clone();
+                let lp = local_rctx.clone();
+                let mid = mid_rctx.clone();
+                let cid = cid_rctx.clone();
+                st_rctx.update(cx, |s, cx| {
+                    let tid = s.active.clone().unwrap_or_default();
+                    s.close_popovers();
+                    s.side_ctx = Some(SideCtxMenu {
+                        target: SideCtxTarget::MediaItem {
+                            kind: SideMediaKind::File,
+                            url: u,
+                            thumb: String::new(),
+                            title: ti,
+                            local_path: lp,
+                            thread_id: tid,
+                            msg_id: mid,
+                            cli_id: cid,
+                            ts: ts_rctx,
+                            from_lightbox: false,
+                        },
+                        x,
+                        y,
+                    });
+                    cx.notify();
+                });
+            })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 if is_saved || !url_open.is_empty() {
@@ -893,6 +982,13 @@ impl InfoPanelView {
         cx: &mut App,
     ) -> AnyElement {
         let url_open = l.url.clone();
+        let st_rctx = self.store.clone();
+        let url_rctx = l.url.clone();
+        let title_rctx = l.title.clone();
+        let thumb_rctx = l.thumb.clone();
+        let mid_rctx = l.msg_id.clone();
+        let cid_rctx = l.cli_id.clone();
+        let ts_rctx = l.ts;
         let host = if l.host.is_empty() {
             l.url.clone()
         } else {
@@ -929,6 +1025,37 @@ impl InfoPanelView {
             .gap(px(9.0))
             .cursor_pointer()
             .hover(move |s| s.bg(pal.surface3))
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                let u = url_rctx.clone();
+                let ti = title_rctx.clone();
+                let th = thumb_rctx.clone();
+                let mid = mid_rctx.clone();
+                let cid = cid_rctx.clone();
+                st_rctx.update(cx, |s, cx| {
+                    let tid = s.active.clone().unwrap_or_default();
+                    s.close_popovers();
+                    s.side_ctx = Some(SideCtxMenu {
+                        target: SideCtxTarget::MediaItem {
+                            kind: SideMediaKind::Link,
+                            url: u,
+                            thumb: th,
+                            title: ti,
+                            local_path: String::new(),
+                            thread_id: tid,
+                            msg_id: mid,
+                            cli_id: cid,
+                            ts: ts_rctx,
+                            from_lightbox: false,
+                        },
+                        x,
+                        y,
+                    });
+                    cx.notify();
+                });
+            })
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 crate::app::open_external(&url_open);

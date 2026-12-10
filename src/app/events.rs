@@ -1214,7 +1214,8 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
             .lock()
             .map(|mut state| {
                 let first_chunk_ready = chunk_done == Some(0) && state.0 != Some(0);
-                let periodic = state.1.elapsed() >= Duration::from_secs(12) && prog.messages > 0;
+                // Giãn nhịp làm mới sidebar lên 20s khi đang sync nền để tránh làm lag thao tác đọc/gõ.
+                let periodic = state.1.elapsed() >= Duration::from_secs(20) && prog.messages > 0;
                 if first_chunk_ready || periodic {
                     state.0 = chunk_done;
                     state.1 = Instant::now();
@@ -1229,12 +1230,16 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
     };
 
     if should_refresh {
-        api::invalidate_all_msg_caches();
         let (sess_gen, active, active_empty) = {
             let s = store.read(cx);
             (s.session_gen, s.active.clone(), s.messages.is_empty())
         };
         let should_reload_active = is_final || active_empty;
+        // Chỉ xoá toàn bộ cache tin nhắn khi đồng bộ hoàn tất hoặc hội thoại đang mở đang trống —
+        // tránh xoá cache mỗi 20s làm giật khung chat đang đọc khi sync chạy nền.
+        if should_reload_active {
+            api::invalidate_all_msg_caches();
+        }
         let store_s = store.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let still_valid =

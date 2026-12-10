@@ -26,7 +26,10 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::app::{AppEvent, AppStore, LightboxState, chat_actions, media_cache, spawn_bg};
+use crate::app::{
+    AppEvent, AppStore, LightboxState, SideCtxMenu, SideCtxTarget, SideMediaKind, chat_actions,
+    media_cache, spawn_bg,
+};
 use crate::app::video_player::{VideoPlayer, fmt_video_time};
 use crate::i18n::t;
 use crate::ui::icons::{IconKind, icon};
@@ -658,9 +661,12 @@ impl Render for LightboxView {
             ));
         }
 
-        // Lưu vào Cloud
+        // Lưu vào Cloud (ưu tiên chuyển tiếp tin gốc giống chuột phải ở chat để giữ preview ảnh/video)
         let st_cloud = self.store.clone();
         let url_cloud = url.clone();
+        let tid_cloud = item.thread_id.clone();
+        let mid_cloud = item.msg_id.clone();
+        let cid_cloud = item.cli_id.clone();
         let kind_hint = if is_video { "video" } else { "image" };
         tools = tools.child(lb_tool_btn(
             "lb-save-cloud",
@@ -669,7 +675,15 @@ impl Render for LightboxView {
             None,
             move |_, cx| {
                 let name = m::file_name_hint(kind_hint, "", &url_cloud);
-                chat_actions::save_url_to_cloud_now(st_cloud.clone(), url_cloud.clone(), name, cx);
+                chat_actions::save_media_item_to_cloud_now(
+                    st_cloud.clone(),
+                    tid_cloud.clone(),
+                    mid_cloud.clone(),
+                    cid_cloud.clone(),
+                    url_cloud.clone(),
+                    name,
+                    cx,
+                );
             },
         ));
 
@@ -1310,7 +1324,14 @@ impl Render for LightboxView {
             }
         };
 
-        // Container sân khấu hỗ trợ cuộn chuột zoom, double-click zoom 2x và kéo pan khi phóng to.
+        // Container sân khấu hỗ trợ cuộn chuột zoom, double-click zoom 2x, kéo pan và chuột phải mở menu giản lược.
+        let st_rctx = self.store.clone();
+        let rctx_url = url.clone();
+        let rctx_thumb = thumb.clone();
+        let rctx_tid = item.thread_id.clone();
+        let rctx_mid = item.msg_id.clone();
+        let rctx_cid = item.cli_id.clone();
+        let rctx_ts = item.ts;
         let stage = div()
             .id("lb-stage")
             .relative()
@@ -1321,6 +1342,44 @@ impl Render for LightboxView {
             .items_center()
             .justify_center()
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                let u = rctx_url.clone();
+                let th = rctx_thumb.clone();
+                let tid = rctx_tid.clone();
+                let mid = rctx_mid.clone();
+                let cid = rctx_cid.clone();
+                st_rctx.update(cx, |s, cx| {
+                    let eff_tid = if tid.is_empty() {
+                        s.active.clone().unwrap_or_default()
+                    } else {
+                        tid
+                    };
+                    s.side_ctx = Some(SideCtxMenu {
+                        target: SideCtxTarget::MediaItem {
+                            kind: if is_video {
+                                SideMediaKind::Video
+                            } else {
+                                SideMediaKind::Photo
+                            },
+                            url: u,
+                            thumb: th,
+                            title: String::new(),
+                            local_path: String::new(),
+                            thread_id: eff_tid,
+                            msg_id: mid,
+                            cli_id: cid,
+                            ts: rctx_ts,
+                            from_lightbox: true,
+                        },
+                        x,
+                        y,
+                    });
+                    cx.notify();
+                });
+            })
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
                 if is_video {
                     return;
