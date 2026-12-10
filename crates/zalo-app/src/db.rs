@@ -3551,7 +3551,8 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 for k in &ram_deleted {
                     deleted.insert(k.clone());
                 }
-                let names = user_names_from_conn(conn);
+                let mut name_cache: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
                 let (max_seen_id, max_deliver_id): (i64, i64) = conn
                     .query_row(
                         "SELECT COALESCE(MAX(seen_msg_id), 0), COALESCE(MAX(deliver_msg_id), 0)
@@ -3712,19 +3713,25 @@ fn merge_call_content(old: &str, new: &str) -> String {
 
                     // [CRIT-04]: KHÔNG GỌI `UPDATE` trên `read_conn` (`query_only = ON`)!
                     // Gom `(row_id, json_str)` để ghi hàng loạt trên `self.lock()` ngay sau khi nhả `read_conn`.
-                    let cur_rx_empty = reactions_val
+                    let cur_rx_total: usize = reactions_val
                         .as_object()
-                        .map(|m| m.is_empty())
-                        .unwrap_or(true);
-                    if cur_rx_empty
-                        && raw.msg_type != "chat.undo"
+                        .map(|m| {
+                            m.values()
+                                .filter_map(|v| v.as_array())
+                                .map(|a| a.len())
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    if raw.msg_type != "chat.undo"
                         && raw.msg_type != "recall"
                         && (!raw.msg_id.is_empty() || !raw.cli_msg_id.is_empty())
                     {
                         if let Some(rebuilt) =
                             Self::recompute_reactions_from_ledger(conn, &raw.msg_id, &raw.cli_msg_id)
                         {
-                            if !rebuilt.is_empty() {
+                            let ledger_total: usize = rebuilt.values().map(|v| v.len()).sum();
+                            if ledger_total > 0 && (cur_rx_total == 0 || ledger_total > cur_rx_total)
+                            {
                                 let json_str = serde_json::to_string(&rebuilt)
                                     .unwrap_or_else(|_| "{}".into());
                                 if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
@@ -3744,10 +3751,23 @@ fn merge_call_content(old: &str, new: &str) -> String {
                                 if uid.is_empty() || reaction_users.contains_key(uid) {
                                     continue;
                                 }
-                                reaction_users.insert(
-                                    uid.to_string(),
-                                    Value::String(names.get(uid).cloned().unwrap_or_default()),
-                                );
+                                let uname = name_cache
+                                    .entry(uid.to_string())
+                                    .or_insert_with(|| {
+                                        conn.prepare_cached(
+                                            "SELECT name FROM user_names WHERE uid = ?1 LIMIT 1",
+                                        )
+                                        .ok()
+                                        .and_then(|mut s| {
+                                            s.query_row(rusqlite::params![uid], |r| {
+                                                r.get::<_, String>(0)
+                                            })
+                                            .ok()
+                                        })
+                                        .unwrap_or_default()
+                                    })
+                                    .clone();
+                                reaction_users.insert(uid.to_string(), Value::String(uname));
                             }
                         }
                     }
@@ -4343,6 +4363,101 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
         }
         Some(map)
+    }
+
+    /// Ghép lại toàn bộ cảm xúc từ sổ cái `reaction_actions` sang bảng `messages` sau khi đồng bộ
+    /// lịch sử hoàn tất (xử lý trường hợp queue `610/611` về trước khi `transfer-sync-v2` ghi xong
+    /// tin nhắn, nên `messages.reactions` đang trống hoặc thiếu lượt đếm).
+    pub fn backfill_reactions_from_ledger(&self) -> usize {
+        let targets: Vec<(String, String)> = self
+            .with_read(|conn| {
+                let mut out = Vec::new();
+                if let Ok(mut st) = conn.prepare_cached(
+                    "SELECT DISTINCT COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
+                     FROM reaction_actions",
+                ) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for pair in rows.flatten() {
+                            if !pair.0.is_empty() || !pair.1.is_empty() {
+                                out.push(pair);
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return 0;
+        }
+        let mut updated: usize = 0;
+        for chunk in targets.chunks(250) {
+            let Ok(mut conn) = self.lock() else {
+                break;
+            };
+            let Ok(tx) =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            else {
+                break;
+            };
+            for (mid, cid) in chunk {
+                let Some(map) = Self::recompute_reactions_from_ledger(&tx, mid, cid) else {
+                    continue;
+                };
+                if map.is_empty() {
+                    continue;
+                }
+                let row_ids = find_message_rowids_by_ids(&tx, mid, cid);
+                if row_ids.is_empty() {
+                    continue;
+                }
+                let ledger_total: usize = map.values().map(|v| v.len()).sum();
+                let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+                for row_id in row_ids {
+                    let existing: Option<(String, Option<String>)> = tx
+                        .prepare_cached(
+                            "SELECT COALESCE(msg_type,''), reactions FROM messages WHERE id = ?1",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_row(rusqlite::params![row_id], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                            })
+                            .ok()
+                        });
+                    let Some((mtype, cur_raw)) = existing else {
+                        continue;
+                    };
+                    if mtype == "chat.undo" || mtype == "recall" {
+                        continue;
+                    }
+                    let cur_total: usize = cur_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.as_object().cloned())
+                        .map(|m| {
+                            m.values()
+                                .filter_map(|v| v.as_array())
+                                .map(|a| a.len())
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    if cur_total == 0 || ledger_total > cur_total {
+                        if let Ok(mut upd) =
+                            tx.prepare_cached("UPDATE messages SET reactions = ?1 WHERE id = ?2")
+                        {
+                            if upd.execute(rusqlite::params![json, row_id]).is_ok() {
+                                updated += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.commit();
+        }
+        updated
     }
 
     /// Cập nhật reaction có chống trùng `action_id` bền vững trên SQLite:
@@ -10837,5 +10952,41 @@ mod tests {
         assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("1"));
         let hits = db.search_messages(Some("t1"), "Zalux", 10).expect("search");
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn backfill_reactions_from_ledger_restores_reactions_arriving_before_sync() {
+        let dir = TempDir::new("backfill_reactions_ledger");
+        let db = Db::open(&dir.0).expect("open");
+
+        // 1) Queue 610/611 về trước lúc sync ghi tin nhắn -> lưu vào sổ cái `reaction_actions`.
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9001", "/-heart", "u1", false));
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9002", "/-heart", "u2", false));
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9003", "/-strong", "u3", false));
+
+        // 2) Sau đó `transfer-sync-v2` mới ghi tin nhắn với `reactions = NULL`.
+        let batch = vec![SyncMsgRow {
+            direction: "them".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "Tin cũ có 3 cảm xúc".into(),
+            ts: 1_700_000_123_000,
+            msg_id: Some("m-rx-1".into()),
+            cli_msg_id: Some("c-rx-1".into()),
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        assert_eq!(db.save_sync_partition_batch("g1", &batch, None), 1);
+
+        // 3) Hậu kỳ sync gọi backfill -> phải ghép đủ 3 lượt thả cảm xúc vào `messages.reactions`.
+        let fixed = db.backfill_reactions_from_ledger();
+        assert_eq!(fixed, 1);
+
+        let hist = db.history("g1", None, None, 10).expect("history");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["reactions"]["/-heart"].as_array().unwrap().len(), 2);
+        assert_eq!(hist[0]["reactions"]["/-strong"].as_array().unwrap().len(), 1);
     }
 }

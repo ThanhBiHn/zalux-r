@@ -409,6 +409,9 @@ struct QueueReq {
 }
 
 const MAX_QUEUE_PAGES: u32 = 25;
+/// Queue cảm xúc lịch sử (`cmd 610` 1-1 / `cmd 611` nhóm) chứa nhiều lượt thả cảm xúc nhỏ trên
+/// mọi nhóm/hội thoại nên cần trần phân trang rộng hơn để không bị cắt sớm sau khi đồng bộ mới.
+const MAX_REACTION_QUEUE_PAGES: u32 = 150;
 
 /// Đăng ký một lệnh queue gửi qua `ws_out` (500..=599 cho tin nhắn/OA, 610/611 cho reaction)
 /// vào `pending_queues` để `next_queue_page` tự phân trang nếu server trả `more: 1`.
@@ -424,23 +427,31 @@ fn register_pending_queue(
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return;
     };
-    let req_id = id_str(v.get("reqId").or_else(|| v.pointer("/data/reqId")));
+    let req_id = id_str(
+        v.get("req_id")
+            .or_else(|| v.get("reqId"))
+            .or_else(|| v.pointer("/data/req_id"))
+            .or_else(|| v.pointer("/data/reqId")),
+    );
     if req_id.is_empty() {
         return;
     }
     let last_id = {
         let lid = id_str(v.get("lastId").or_else(|| v.pointer("/data/lastId")));
-        if lid.is_empty() { "0".to_string() } else { lid }
+        if lid.is_empty() || lid == "null" {
+            "1".to_string()
+        } else {
+            lid
+        }
     };
-    pending.insert(
-        req_id,
-        QueueReq {
-            cmd,
-            sub,
-            page: 0,
-            last_id,
-        },
-    );
+    let req = QueueReq {
+        cmd,
+        sub,
+        page: 0,
+        last_id,
+    };
+    pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
+    pending.insert(req_id, req);
 }
 
 /// Mở các queue server yêu cầu (`qCmds`/`ctrl_qCmds`) để nhận push realtime.
@@ -473,27 +484,50 @@ async fn open_queues(
         }
     }
     core.set_oa_ws_queues(oa_queues);
+    // Đảm bảo luôn chủ động mở hàng đợi cảm xúc lịch sử 1-1 (610) & nhóm (611)
+    // kể cả khi handshake `qCmds` bỏ sót, đồng thời ghép lại sổ cái `reaction_actions`
+    // sang `messages.reactions` trên luồng nền cho các DB đã đồng bộ sẵn trước đó.
+    if !list.iter().any(|(c, _, _)| *c == 610) {
+        list.push((610, 1, "old_react_1on1".to_string()));
+    }
+    if !list.iter().any(|(c, _, _)| *c == 611) {
+        list.push((611, 1, "old_react_group".to_string()));
+    }
+    {
+        let core_bf = core.clone();
+        let guard_bf = core.session_guard();
+        tokio::spawn(async move {
+            let db_bf = core_bf.db.clone();
+            let fixed = tokio::task::spawn_blocking(move || db_bf.backfill_reactions_from_ledger())
+                .await
+                .unwrap_or(0);
+            if fixed > 0 && core_bf.check_session_guard(&guard_bf) {
+                eprintln!("[live] hồi phục cảm xúc từ sổ cái cho {fixed} tin nhắn");
+                core_bf.emit("sync-postprocess-done", json!({}));
+            }
+        });
+    }
     for (cmd, sub, name) in list {
         let req_id = format!("req_{}", *nreq);
         *nreq += 1;
+        // Lần kéo đầu tiên của các hàng đợi offline (510/511, 610/611, 513/516/518...) dùng `lastId: 1`.
         let body = json!({
             "first": true,
             "reqId": req_id,
-            "lastId": "0",
+            "lastId": 1,
             "preIds": [],
         });
         // Phân trang mọi queue tin nhắn/OA (500..=599) lẫn queue reaction cũ (610/611)
         // để đồng bộ đủ tin OA/ZNS (`pageMsgs`/`oaMsgs`) và cảm xúc (không dừng ở trang 1).
         if (500..=599).contains(&cmd) || matches!(cmd, 610 | 611) {
-            pending.insert(
-                req_id,
-                QueueReq {
-                    cmd,
-                    sub,
-                    page: 0,
-                    last_id: "0".to_string(),
-                },
-            );
+            let req = QueueReq {
+                cmd,
+                sub,
+                page: 0,
+                last_id: "1".to_string(),
+            };
+            pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
+            pending.insert(req_id, req);
         }
         match conn.send_cmd(cmd, sub, &body.to_string()).await {
             Ok(()) => eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}"),
@@ -511,47 +545,121 @@ fn next_queue_page(
     nreq: &mut u32,
 ) -> Option<(u16, u8, String)> {
     let data = v.get("data")?;
-    let req_id = id_str(data.get("reqId"));
-    if req_id.is_empty() {
-        return None;
-    }
-    let prev = pending.remove(&req_id)?;
     let has_more = match data.get("more") {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
         Some(Value::String(s)) => matches!(s.trim(), "1" | "true"),
         _ => false,
     };
-    if !has_more || prev.page >= MAX_QUEUE_PAGES {
+    let req_id = id_str(
+        data.get("req_id")
+            .or_else(|| data.get("reqId"))
+            .or_else(|| v.get("req_id"))
+            .or_else(|| v.get("reqId")),
+    );
+    let hdr_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+    let hdr_sub = v.get("subCmd").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+    let q_fallback_key = format!("_q_{hdr_cmd}_{hdr_sub}");
+
+    let prev = if !req_id.is_empty() {
+        let p = pending.remove(&req_id);
+        if p.is_some() {
+            pending.remove(&q_fallback_key);
+        }
+        p.or_else(|| pending.remove(&q_fallback_key))
+    } else if (500..=599).contains(&hdr_cmd) || matches!(hdr_cmd, 610 | 611) {
+        pending.remove(&q_fallback_key).or_else(|| {
+            has_more.then(|| QueueReq {
+                cmd: hdr_cmd,
+                sub: hdr_sub,
+                page: 0,
+                last_id: "1".to_string(),
+            })
+        })
+    } else {
+        None
+    }?;
+    let max_pages = if matches!(prev.cmd, 610 | 611) {
+        MAX_REACTION_QUEUE_PAGES
+    } else {
+        MAX_QUEUE_PAGES
+    };
+    if !has_more || prev.page >= max_pages {
         return None;
     }
-    let last_action_id = id_str(data.get("lastActionId").or_else(|| data.get("lastId")));
+    let qkey = format!("{}_{}", prev.cmd, prev.sub);
+    let last_id_val = data
+        .get("lastActionId")
+        .filter(|val| {
+            let s = id_str(Some(val));
+            !s.is_empty() && s != "0"
+        })
+        .or_else(|| {
+            data.pointer(&format!("/queueStatus/{qkey}/lastId")).filter(|val| {
+                let s = id_str(Some(val));
+                !s.is_empty() && s != "0"
+            })
+        })
+        .or_else(|| {
+            data.get("lastId").filter(|val| {
+                let s = id_str(Some(val));
+                !s.is_empty() && s != "0"
+            })
+        })
+        .cloned()
+        .or_else(|| {
+            for key in ["reacts", "reactGroups"] {
+                if let Some(last_item) = data
+                    .get(key)
+                    .and_then(|x| x.as_array())
+                    .and_then(|a| a.last())
+                {
+                    if let Some(val) = last_item
+                        .get("actionId")
+                        .or_else(|| last_item.get("msgId"))
+                        .filter(|val| {
+                            let s = id_str(Some(val));
+                            !s.is_empty() && s != "0"
+                        })
+                    {
+                        return Some(val.clone());
+                    }
+                }
+            }
+            None
+        })?;
+    let last_action_id = id_str(Some(&last_id_val));
     if last_action_id.is_empty() || last_action_id == "0" || last_action_id == prev.last_id {
         return None;
     }
     let next_req_id = format!("req_{}", *nreq);
     *nreq += 1;
-    let pre_ids: Vec<String> = if prev.last_id.is_empty() || prev.last_id == "0" {
-        Vec::new()
-    } else {
-        vec![prev.last_id]
-    };
+    let pre_ids_val: Value = data
+        .pointer(&format!("/queueStatus/{qkey}/ids"))
+        .filter(|val| val.is_array())
+        .cloned()
+        .unwrap_or_else(|| {
+            if prev.last_id.is_empty() || prev.last_id == "0" || prev.last_id == "1" {
+                json!([])
+            } else {
+                json!([prev.last_id])
+            }
+        });
     let body = json!({
         "first": false,
         "reqId": next_req_id,
-        "lastId": last_action_id,
-        "preIds": pre_ids,
+        "lastId": last_id_val,
+        "preIds": pre_ids_val,
     })
     .to_string();
-    pending.insert(
-        next_req_id,
-        QueueReq {
-            cmd: prev.cmd,
-            sub: prev.sub,
-            page: prev.page + 1,
-            last_id: last_action_id,
-        },
-    );
+    let next_req = QueueReq {
+        cmd: prev.cmd,
+        sub: prev.sub,
+        page: prev.page + 1,
+        last_id: last_action_id,
+    };
+    pending.insert(format!("_q_{}_{}", prev.cmd, prev.sub), next_req.clone());
+    pending.insert(next_req_id, next_req);
     Some((prev.cmd, prev.sub, body))
 }
 
@@ -726,6 +834,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             continue;
         };
         let is_group = key == "reactGroups";
+        let mut applied_in_batch: usize = 0;
         if std::env::var("ZALO_SIDECAR_DEBUG").is_ok() {
             eprintln!("[react] {key} count={} first={}", arr.len(), arr.first().cloned().unwrap_or(Value::Null));
         }
@@ -848,6 +957,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                     // Đã từng lưu action_id này vào SQLite ở phiên trước -> không phát lại tránh đếm kép trên UI.
                     continue;
                 }
+                applied_in_batch += 1;
                 let target_mine = core.db.is_self_message(&target, &cli_target);
                 let is_historical = matches!(ws_cmd, 610 | 611);
                 core.emit(
@@ -866,6 +976,19 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         "target_mine": target_mine,
                     }),
                 );
+            }
+        }
+        if matches!(ws_cmd, 610 | 611) || applied_in_batch > 0 {
+            let more_flag = data
+                .get("more")
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            eprintln!(
+                "[live] reaction queue cmd={ws_cmd} key={key} batch={} applied={applied_in_batch} more={more_flag}",
+                arr.len()
+            );
+            if matches!(ws_cmd, 610 | 611) && applied_in_batch > 0 && matches!(more_flag.as_str(), "0" | "false") {
+                core.emit("sync-postprocess-done", json!({}));
             }
         }
     }

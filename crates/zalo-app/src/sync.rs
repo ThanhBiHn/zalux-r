@@ -539,6 +539,13 @@ fn complete_synced_so_far(core: &AppCore, reason: &str) {
         let _ = tokio::task::spawn_blocking(move || {
             if core_chk.check_session_guard(&guard_chk) {
                 let _ = db_rep.repair_synced_message_labels();
+                let rx_fixed = db_rep.backfill_reactions_from_ledger();
+                if rx_fixed > 0 {
+                    slog(
+                        &core_chk,
+                        format!("BACKFILLED reactions from ledger onto {rx_fixed} messages"),
+                    );
+                }
                 db_rep.resume_fts5_after_bulk_sync();
                 db_rep.shrink_memory();
             }
@@ -547,6 +554,8 @@ fn complete_synced_so_far(core: &AppCore, reason: &str) {
         if !core_res.check_session_guard(&guard) {
             return;
         }
+        let _ = core_res.request_old_reactions_with_cooldown(false, std::time::Duration::ZERO);
+        let _ = core_res.request_old_reactions_with_cooldown(true, std::time::Duration::ZERO);
         let n = core_res.resolve_unknown_senders(None, 1000).await;
         if n > 0 {
             slog(&core_res, format!("RESOLVED {n} unknown group member names"));
@@ -2769,6 +2778,13 @@ async fn on_message_session_finished(
             let _ = tokio::task::spawn_blocking(move || {
                 if core_chk.check_session_guard(&guard_chk) {
                     let _ = db_rep.repair_synced_message_labels();
+                    let rx_fixed = db_rep.backfill_reactions_from_ledger();
+                    if rx_fixed > 0 {
+                        slog(
+                            &core_chk,
+                            format!("BACKFILLED reactions from ledger onto {rx_fixed} messages"),
+                        );
+                    }
                     db_rep.resume_fts5_after_bulk_sync();
                     db_rep.shrink_memory();
                 }
@@ -2777,6 +2793,8 @@ async fn on_message_session_finished(
             if !core_res.check_session_guard(&guard) {
                 return;
             }
+            let _ = core_res.request_old_reactions_with_cooldown(false, std::time::Duration::ZERO);
+            let _ = core_res.request_old_reactions_with_cooldown(true, std::time::Duration::ZERO);
             let n = core_res.resolve_unknown_senders(None, 1000).await;
             if n > 0 {
                 slog(&core_res, format!("RESOLVED {n} unknown group member names"));
@@ -2800,15 +2818,29 @@ async fn on_message_session_finished(
     Ok(())
 }
 
-/// Nâng loại tin nhắn khi protobuf trả `webchat` nhưng payload JSON là thẻ `chat.ecard`
-/// (nhắc hẹn `action.open.reminder`, thiệp chào mừng `action.open.sendsticker` / `ecard_`).
+/// Nâng loại tin nhắn khi protobuf trả `webchat` nhưng payload JSON thực chất là thẻ `chat.ecard`
+/// (nhắc hẹn `action.open.reminder`, thiệp chào mừng `action.open.sendsticker` / `ecard_`),
+/// video hoặc tệp đính kèm.
 fn refine_sync_msg_type(base_type: String, content_json: &str) -> String {
-    if base_type == "webchat"
-        && (content_json.contains("action.open.reminder")
+    if base_type == "webchat" {
+        if content_json.contains("action.open.reminder")
             || content_json.contains("action.open.sendsticker")
-            || (content_json.contains("show.profile") && content_json.contains("ecard_")))
-    {
-        return "chat.ecard".to_string();
+            || (content_json.contains("show.profile") && content_json.contains("ecard_"))
+        {
+            return "chat.ecard".to_string();
+        }
+        let low = content_json.to_ascii_lowercase();
+        if low.contains("\"atttype\":\"chat.video")
+            || low.contains("\"atttype\":\"video\"")
+            || low.contains("\"action\":\"chat.video")
+            || ((low.contains("\"href\":\"http") || low.contains("\"fileurl\":\"http"))
+                && (low.contains(".mp4\"") || low.contains(".mov\"") || low.contains(".mp4?")))
+        {
+            return "chat.video.msg".to_string();
+        }
+        if low.contains("\"atttype\":\"share.file\"") || low.contains("\"action\":\"share.file\"") {
+            return "share.file".to_string();
+        }
     }
     base_type
 }
@@ -3184,7 +3216,11 @@ fn message_content(
             }
         }
     }
-    if matches!(msg_type, "chat.gif" | "chat.photo" | "chat.video.msg") && raw.starts_with("http") {
+    if matches!(
+        msg_type,
+        "chat.gif" | "chat.photo" | "chat.video.msg" | "chat.video.live.msg"
+    ) && raw.starts_with("http")
+    {
         obj.entry("href".to_string())
             .or_insert(Value::String(raw.to_string()));
         if msg_type == "chat.photo" {
@@ -3360,11 +3396,31 @@ fn extract_sync_mentions(
 
     if raw_arr.is_none() {
         if let Some(meta) = &m.meta {
-            if let Some(prop) = &meta.property {
-                let ext = prop.ext.trim();
-                if !ext.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(ext) {
-                        raw_arr = pick_from_val(&v);
+            if !meta.mentions.is_empty() {
+                let list: Vec<Value> = meta
+                    .mentions
+                    .iter()
+                    .filter(|item| !item.uid.trim().is_empty() || item.len > 0)
+                    .map(|item| {
+                        json!({
+                            "uid": item.uid,
+                            "pos": item.pos,
+                            "len": item.len,
+                            "type": item.mention_type,
+                        })
+                    })
+                    .collect();
+                if !list.is_empty() {
+                    raw_arr = Some(list);
+                }
+            }
+            if raw_arr.is_none() {
+                if let Some(prop) = &meta.property {
+                    let ext = prop.ext.trim();
+                    if !ext.is_empty() {
+                        if let Ok(v) = serde_json::from_str::<Value>(ext) {
+                            raw_arr = pick_from_val(&v);
+                        }
                     }
                 }
             }
@@ -4314,6 +4370,30 @@ mod tests {
         let v2: Value = serde_json::from_str(&c2).unwrap();
         assert_eq!(v2["mentions"][0]["uid"], "-1");
         assert_eq!(v2["mentions"][0]["type"], 1);
+
+        // 3) mentions trực tiếp trong field 2 (`meta.mentions`) của Sync2.MetaData với globalId cần phân giải.
+        let m3 = proto::SyncMessage {
+            msg_type: 0,
+            sender_id: "u1".into(),
+            timestamp: 3000,
+            content: "Nhờ @An kiểm tra".into(),
+            meta: Some(proto::MetaData {
+                mentions: vec![proto::Mention {
+                    uid: "GID_AN_32CHARS_00000000000000000".into(),
+                    pos: 4,
+                    len: 3,
+                    mention_type: 0,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (c3, t3) = message_content(&m3, "webchat", &gm);
+        assert_eq!(t3, "Nhờ @An kiểm tra");
+        let v3: Value = serde_json::from_str(&c3).unwrap();
+        assert_eq!(v3["mentions"][0]["uid"], "100002");
+        assert_eq!(v3["mentions"][0]["pos"], 4);
+        assert_eq!(v3["mentions"][0]["len"], 3);
     }
 
     #[test]
