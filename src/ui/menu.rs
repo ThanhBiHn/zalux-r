@@ -1933,7 +1933,7 @@ pub fn render_side_context_menu(
                 panel = panel.child(ctx_row(
                     "sctx-media-cloud",
                     IconKind::Cloud,
-                    t(lang, "Lưu vào Cloud (My Documents)", "Save to My Documents"),
+                    t(lang, "Lưu vào My Documents", "Save to My Documents"),
                     false,
                     false,
                     false,

@@ -32,7 +32,8 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, BoxShadow, MouseButton, div, ease_out_quint, point, px, size,
+    Animation, AnimationExt as _, BoxShadow, MouseButton, StatefulInteractiveElement as _,
+    StyledImage as _, div, ease_out_quint, point, px, size,
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
 };
@@ -202,7 +203,17 @@ impl RootShell {
             }
         }));
 
+        subs.push(cx.observe_window_appearance(window, |this, window, cx| {
+            let changed = theme::sync_window_appearance(window.appearance());
+            let cur_theme = this.store.read(cx).shell_settings.theme.clone();
+            if changed && cur_theme.eq_ignore_ascii_case("system") {
+                theme::sync_gpui_component_theme(&cur_theme, Some(window), cx);
+                cx.notify();
+            }
+        }));
+
         let initial_theme = store.read(cx).shell_settings.theme.clone();
+        theme::sync_window_appearance(window.appearance());
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
 
         Self {
@@ -415,10 +426,240 @@ impl Focusable for RootShell {
     }
 }
 
+/// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
+/// chỉ hiển thị khi compositor Wayland (ví dụ GNOME/Mutter trên Ubuntu 26) từ chối
+/// Server-Side Decorations (`Decorations::Client`). Không bao giờ hiện trên Windows/macOS/KDE/X11.
+fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpui::AnyElement {
+    let is_max = window.is_maximized();
+    let logo_el = if let Some(logo) = crate::app::media_cache::zalux_logo() {
+        gpui::img(gpui::ImageSource::Render(logo))
+            .size(px(16.0))
+            .rounded(px(4.0))
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        div()
+            .size(px(14.0))
+            .rounded(px(4.0))
+            .bg(pal.accent)
+            .into_any_element()
+    };
+
+    let ctrl_btn = |id: &'static str,
+                    glyph: &'static str,
+                    danger: bool,
+                    on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>| {
+        div()
+            .id(id)
+            .w(px(36.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(pal.text2)
+            .cursor_pointer()
+            .hover(move |s| {
+                if danger {
+                    s.bg(pal.danger).text_color(theme::hex(0xffffff))
+                } else {
+                    s.bg(pal.surface3).text_color(pal.text)
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            })
+            .child(glyph)
+    };
+
+    div()
+        .id("zalux-csd-titlebar")
+        .w_full()
+        .h(px(34.0))
+        .flex_shrink_0()
+        .px(px(10.0))
+        .bg(pal.bg2)
+        .border_b_1()
+        .border_color(pal.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+            if ev.click_count == 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .child(logo_el)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .truncate()
+                        .child(title.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .flex_shrink_0()
+                .child(ctrl_btn(
+                    "csd-win-min",
+                    "−",
+                    false,
+                    Box::new(|window, _| window.minimize_window()),
+                ))
+                .child(ctrl_btn(
+                    "csd-win-max",
+                    if is_max { "❐" } else { "□" },
+                    false,
+                    Box::new(|window, _| window.zoom_window()),
+                ))
+                .child(ctrl_btn(
+                    "csd-win-close",
+                    "×",
+                    true,
+                    Box::new(|window, _| window.remove_window()),
+                )),
+        )
+        .into_any_element()
+}
+
+fn append_csd_resize_handles(mut root: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    use gpui::{CursorStyle, ResizeEdge};
+    let edge = px(5.0);
+    let corner = px(10.0);
+    root = root
+        .child(
+            div()
+                .id("csd-resize-t")
+                .absolute()
+                .top_0()
+                .left(corner)
+                .right(corner)
+                .h(edge)
+                .cursor(CursorStyle::ResizeUpDown)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::Top);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-b")
+                .absolute()
+                .bottom_0()
+                .left(corner)
+                .right(corner)
+                .h(edge)
+                .cursor(CursorStyle::ResizeUpDown)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::Bottom);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-l")
+                .absolute()
+                .left_0()
+                .top(corner)
+                .bottom(corner)
+                .w(edge)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::Left);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-r")
+                .absolute()
+                .right_0()
+                .top(corner)
+                .bottom(corner)
+                .w(edge)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::Right);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-tl")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(corner)
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::TopLeft);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-tr")
+                .absolute()
+                .top_0()
+                .right_0()
+                .size(corner)
+                .cursor(CursorStyle::ResizeUpRightDownLeft)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::TopRight);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-bl")
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .size(corner)
+                .cursor(CursorStyle::ResizeUpRightDownLeft)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::BottomLeft);
+                }),
+        )
+        .child(
+            div()
+                .id("csd-resize-br")
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(corner)
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::BottomRight);
+                }),
+        );
+    root
+}
+
 impl Render for RootShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Giải phóng ngay GPU Texture Atlas của các ảnh đã bị đuổi khỏi LRU hoặc sau khi đóng Lightbox.
-        let _ = crate::app::media_cache::flush_dropped_images(cx);
+        let _ = crate::app::media_cache::flush_dropped_images_in_window(window, cx);
 
         // Đồng bộ viewport + tiêu đề unread + theme gpui-component.
         let vp = window.viewport_size();
@@ -493,20 +734,8 @@ impl Render for RootShell {
         }
 
         let pal = theme::palette(&theme_name);
-
-        // Ưu tiên tuyệt đối bộ font màu `sbix` "Zalo Emoji" tổng hợp từ sprite Zalo
-        // (mọi emoji gõ nhanh `:D`, `:)`, `:))` trong ô nhập dưới đều lên đúng bộ Zalo).
-        let emoji_fallbacks = gpui::FontFallbacks::from_fonts(vec![
-            "Zalo Emoji".into(),
-            "Segoe UI Emoji".into(),
-            "Twemoji".into(),
-            "Twitter Color Emoji".into(),
-            "Apple Color Emoji".into(),
-            "Noto Emoji".into(),
-            "Noto Sans Symbols 2".into(),
-            "Noto Sans Symbols".into(),
-            "Symbola".into(),
-        ]);
+        let emoji_fallbacks = theme::emoji_font_fallbacks();
+        let needs_csd = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
 
         if !logged_in {
             let mut login_root = div()
@@ -514,13 +743,26 @@ impl Render for RootShell {
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
                 .relative()
+                .flex()
+                .flex_col()
                 .size_full()
+                .font_family(theme::current_ui_font_family())
                 .bg(pal.bg)
                 .text_color(pal.text)
-                .child(login::render_login(&self.store, window, cx))
+                .when(needs_csd, |d| d.child(render_csd_titlebar(&title, pal, window)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(login::render_login(&self.store, window, cx)),
+                )
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))
                 });
+            if needs_csd && !window.is_maximized() {
+                login_root = append_csd_resize_handles(login_root);
+            }
             login_root.text_style().font_fallbacks = Some(emoji_fallbacks);
             return login_root.into_any_element();
         }
@@ -567,9 +809,14 @@ impl Render for RootShell {
             .flex_col()
             .size_full()
             .overflow_hidden()
+            .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
+
+        if needs_csd {
+            root = root.child(render_csd_titlebar(&title, pal, window));
+        }
 
         if let Some(bar) = call_bar {
             root = root.child(bar);
@@ -827,6 +1074,10 @@ impl Render for RootShell {
         // --- Toast thông báo ---
         if !toast.is_empty() {
             root = root.child(gpui::deferred(common::toast_banner(&toast, toast_error, pal)).with_priority(75));
+        }
+
+        if needs_csd && !window.is_maximized() {
+            root = append_csd_resize_handles(root);
         }
 
         root.into_any_element()

@@ -44,8 +44,12 @@ Source: "..\..\assets\zalux.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zalux.png"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"
-Name: "{autodesktop}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"; Tasks: desktopicon
+Name: "{autoprograms}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "me.zalux.desktop"
+Name: "{autodesktop}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "me.zalux.desktop"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\me.zalux.desktop"; ValueType: string; ValueName: "DisplayName"; ValueData: "Zalux"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\me.zalux.desktop"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\zalux.png"; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\zalux-r.exe"; Description: "{cm:LaunchProgram,Zalux}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\zalux-r.exe"; Description: "{cm:LaunchProgram,Zalux}"; Flags: nowait postinstall skipifsilent runasoriginaluser

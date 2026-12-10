@@ -36,6 +36,8 @@ pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/todo-laterx/zalux-r/releases/latest/download/latest.json";
 pub const LATEST_API_URL: &str =
     "https://api.github.com/repos/todo-laterx/zalux-r/releases/latest";
+pub const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/todo-laterx/zalux-r/releases?per_page=15";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -94,10 +96,25 @@ pub enum UpdatePhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseEntry {
+    pub tag: String,
+    pub version: String,
+    pub title: String,
+    pub body: String,
+    pub published_at: String,
+    pub html_url: String,
+    pub prerelease: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateState {
     pub phase: UpdatePhase,
     pub last_checked_hm: Option<String>,
     pub install_kind: InstallKind,
+    pub latest_known_version: Option<String>,
+    pub releases: Vec<ReleaseEntry>,
+    pub releases_loading: bool,
+    pub releases_error: Option<String>,
 }
 
 impl Default for UpdateState {
@@ -106,6 +123,10 @@ impl Default for UpdateState {
             phase: UpdatePhase::Idle,
             last_checked_hm: None,
             install_kind: detect_install_kind(),
+            latest_known_version: None,
+            releases: Vec::new(),
+            releases_loading: false,
+            releases_error: None,
         }
     }
 }
@@ -175,11 +196,17 @@ struct ManifestPlatform {
 struct GithubLatestRelease {
     tag_name: String,
     #[serde(default)]
-    body: String,
+    name: Option<String>,
     #[serde(default)]
-    published_at: String,
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 /// Khóa platform tương ứng trong `latest.json` của GitHub Releases.
@@ -502,6 +529,94 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))
 }
 
+/// Tải danh sách tối đa 15 bản phát hành gần nhất từ GitHub Releases để hiển thị
+/// Release Notes dạng diff theo phiên bản ngay trong ứng dụng.
+pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
+    let client = build_http_client(Duration::from_secs(15))?;
+    let resp = client
+        .get(RELEASES_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Không thể tải lịch sử phiên bản từ GitHub: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub Releases trả về mã lỗi {}",
+            resp.status()
+        ));
+    }
+
+    let items: Vec<GithubLatestRelease> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Lỗi phân tích danh sách GitHub Releases: {e}"))?;
+
+    let mut out: Vec<ReleaseEntry> = items
+        .into_iter()
+        .filter(|r| !r.draft)
+        .map(|r| {
+            let version = normalize_version(&r.tag_name).to_string();
+            let title = r
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| r.tag_name.clone());
+            let html_url = if r.html_url.trim().is_empty() {
+                format!("{RELEASES_URL}/tag/{}", r.tag_name)
+            } else {
+                r.html_url
+            };
+            ReleaseEntry {
+                tag: r.tag_name,
+                version,
+                title,
+                body: r.body.unwrap_or_default(),
+                published_at: r.published_at.unwrap_or_default(),
+                html_url,
+                prerelease: r.prerelease,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        match (
+            semver::Version::parse(&a.version),
+            semver::Version::parse(&b.version),
+        ) {
+            (Ok(va), Ok(vb)) => vb.cmp(&va),
+            _ => b.published_at.cmp(&a.published_at),
+        }
+    });
+
+    Ok(out)
+}
+
+/// Lọc các bản phát hành mới hơn phiên bản `current` (dạng diff từ bản hiện tại → bản mới nhất).
+pub fn releases_newer_than<'a>(
+    releases: &'a [ReleaseEntry],
+    current: &str,
+) -> Vec<&'a ReleaseEntry> {
+    releases
+        .iter()
+        .filter(|r| is_newer_version(current, &r.version))
+        .collect()
+}
+
+/// Định dạng ngày ISO-8601 (`2026-04-12T10:20:30Z`) thành `12/04/2026` gọn gàng.
+pub fn format_release_date(iso: &str) -> String {
+    let date_part = iso.trim().split('T').next().unwrap_or("");
+    let mut parts = date_part.split('-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d)) if y.len() == 4 && m.len() == 2 && d.len() == 2 => {
+            format!("{d}/{m}/{y}")
+        }
+        _ => date_part.to_string(),
+    }
+}
+
 /// Cho phép ghi đè URL manifest bằng `ZALUX_UPDATE_MANIFEST_URL` khi test bản build nội bộ
 /// (chỉ chấp nhận `https://` hoặc `http://127.0.0.1` / `http://localhost`).
 fn effective_manifest_url() -> String {
@@ -570,10 +685,12 @@ pub async fn check_for_updates() -> Result<CheckOutcome, String> {
         } else {
             gh.html_url
         };
+        let gh_body = gh.body.unwrap_or_default();
+        let gh_pub = gh.published_at.unwrap_or_default();
         return Ok(CheckOutcome::Available(Box::new(UpdateRelease {
             version,
-            notes: compact_release_notes(&gh.body),
-            pub_date: gh.published_at,
+            notes: compact_release_notes(&gh_body),
+            pub_date: gh_pub,
             release_url,
             asset_url: None,
             sha256: None,
@@ -1009,5 +1126,43 @@ mod tests {
         assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_ZIP"));
         assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_DEST"));
         assert!(!WINDOWS_EXPAND_ARCHIVE_CMD.contains("$args"));
+    }
+
+    #[test]
+    fn releases_newer_than_filters_and_formats_dates() {
+        let list = vec![
+            ReleaseEntry {
+                tag: "v1.2.0".into(),
+                version: "1.2.0".into(),
+                title: "v1.2.0".into(),
+                body: "- New feature".into(),
+                published_at: "2026-12-10T08:00:00Z".into(),
+                html_url: String::new(),
+                prerelease: false,
+            },
+            ReleaseEntry {
+                tag: "v1.1.0".into(),
+                version: "1.1.0".into(),
+                title: "v1.1.0".into(),
+                body: "- Fix sync".into(),
+                published_at: "2026-12-05T08:00:00Z".into(),
+                html_url: String::new(),
+                prerelease: false,
+            },
+            ReleaseEntry {
+                tag: "v1.0.1".into(),
+                version: "1.0.1".into(),
+                title: "v1.0.1".into(),
+                body: "- Current".into(),
+                published_at: "2026-12-01T08:00:00Z".into(),
+                html_url: String::new(),
+                prerelease: false,
+            },
+        ];
+        let diff = releases_newer_than(&list, "1.0.1");
+        assert_eq!(diff.len(), 2);
+        assert_eq!(diff[0].version, "1.2.0");
+        assert_eq!(diff[1].version, "1.1.0");
+        assert_eq!(format_release_date("2026-12-10T08:00:00Z"), "10/12/2026");
     }
 }

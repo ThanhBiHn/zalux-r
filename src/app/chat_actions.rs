@@ -743,7 +743,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 let prewarm_ids: Vec<String> = list
                     .iter()
                     .filter(|t| !t.hidden)
-                    .take(6)
+                    .take(20)
                     .map(|t| t.id.clone())
                     .collect();
                 let mut presence_uids: Vec<String> = Vec::new();
@@ -916,7 +916,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         return;
     }
 
-    let (sess_gen, seq, is_plain_friend, cleared_unread) = store.update(cx, |s, cx| {
+    let (sess_gen, seq, is_plain_friend, cleared_unread, show_info) = store.update(cx, |s, cx| {
         // BẮT BUỘC (chuẩn Zalo): mở khoá hội thoại ẩn chỉ để XEM — rời sang hội thoại khác
         // là thu hồi ngay, muốn vào lại phải nhập đúng mật mã.
         if !s.unlocked_hidden.is_empty() {
@@ -977,22 +977,22 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
 
         trim_c_heap_throttled(20);
 
-        match api::history_instant(&tid) {
-            Ok(mut local) => {
-                dedupe_messages(&mut local);
-                if let Some(oldest_ts) = local.first().map(|m| m.ts).filter(|&t| t > 0) {
-                    api::prewarm_older(tid.clone(), oldest_ts);
-                }
-                s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
-                s.has_newer = false;
-                s.loading_chat = local.is_empty();
-                s.messages = local;
+        // Chỉ đọc RAM cache (0ms) trên luồng UI chính — tuyệt đối không lock SQLite đồng bộ khi
+        // click nhóm mới (SQLite sẽ được nạp tức thì ở nền bởi `load_chat_with_seq`).
+        if let Some(mut local) = api::history_cached_only(&tid) {
+            dedupe_messages(&mut local);
+            if let Some(oldest_ts) = local.first().map(|m| m.ts).filter(|&t| t > 0) {
+                api::prewarm_older(tid.clone(), oldest_ts);
             }
-            Err(_) => {
-                s.messages.clear();
-                s.has_newer = false;
-                s.loading_chat = true;
-            }
+            s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+            s.has_newer = false;
+            s.loading_chat = local.is_empty();
+            s.messages = local;
+        } else {
+            s.messages.clear();
+            s.has_older = false;
+            s.has_newer = false;
+            s.loading_chat = true;
         }
 
         s.at_bottom = scroll_bottom;
@@ -1008,10 +1008,11 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             .map(|t| !t.group && !t.oa && !t.cloud)
             .unwrap_or(false);
 
+        let show_info = s.show_info;
         s.active = Some(tid.clone());
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
-        (s.session_gen, seq, is_plain_friend, cleared_unread)
+        (s.session_gen, seq, is_plain_friend, cleared_unread, show_info)
     });
 
     if cleared_unread {
@@ -1023,6 +1024,10 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
 
     // Chạy pha 1 + pha 2 đồng bộ lịch sử/ghim/thành viên/mark_seen ở nền.
     load_chat_with_seq(store.clone(), tid.clone(), Some(seq), cx);
+    // Nếu sidebar Thông tin hội thoại đang mở sẵn, nạp luôn kho Ảnh/Video/Tệp/Nhắc hẹn cho hội thoại mới.
+    if show_info {
+        load_info_now(store.clone(), cx);
+    }
 
     if is_plain_friend {
         let store_p = store.clone();
@@ -1131,6 +1136,7 @@ pub fn apply_loaded_messages(
     let unchanged = existing == final_list;
     if !unchanged {
         store.messages = final_list;
+        store.bump_messages_rev();
     }
     if !unchanged && !preserve_older && (force_scroll || store.at_bottom) {
         store.scroll_seq = store.scroll_seq.saturating_add(1);
@@ -1353,18 +1359,15 @@ async fn load_chat_async_inner(
         let mut had_local = false;
         let was_empty = s.messages.is_empty();
         // Nếu người dùng vừa nhảy tới cửa sổ lịch sử cũ (`s.has_newer == true` hoặc `s.chat_seq != seq`),
-        // không ghi đè cửa sổ tin nhắn đã nhảy.
+        // không ghi đè cửa sổ tin nhắn đã nhảy. Chỉ kiểm RAM cache trên luồng UI, miss sẽ đọc SQLite ở nền ngay sau đây.
         if s.chat_seq == seq && !s.has_newer {
-            match api::history_instant(&tid) {
-                Ok(mut local) => {
-                    dedupe_messages(&mut local);
-                    had_local = !local.is_empty();
-                    let already_hydrated = had_local && s.messages == local;
-                    if !already_hydrated {
-                        apply_loaded_messages(s, &tid, local, was_empty, cx);
-                    }
+            if let Some(mut local) = api::history_cached_only(&tid) {
+                dedupe_messages(&mut local);
+                had_local = !local.is_empty();
+                let already_hydrated = had_local && s.messages == local;
+                if !already_hydrated {
+                    apply_loaded_messages(s, &tid, local, was_empty, cx);
                 }
-                Err(e) => s.show_toast(e, true, cx),
             }
         } else {
             had_local = !s.messages.is_empty();
@@ -1377,16 +1380,54 @@ async fn load_chat_async_inner(
             .map(|t| t.group)
             .unwrap_or(false);
 
-        s.loading_chat = !had_local && is_group;
+        s.loading_chat = !had_local;
         s.typing_until = 0;
 
         let cleared_unread = clear_unread_in_store(s, &tid);
         cx.notify();
         Some((s.session_gen, seq, had_local, is_group, cleared_unread))
     });
-    let Some((sess_gen, seq, had_local, is_group, cleared_unread)) = init else {
+    let Some((sess_gen, seq, mut had_local, is_group, cleared_unread)) = init else {
         return;
     };
+
+    // 1b) Nếu miss RAM cache: nạp SQLite cục bộ ngay trên luồng nền (< 2-5ms, không chặn UI thread!)
+    if !had_local {
+        let tid_bg = tid.clone();
+        let local_res = spawn_bg(async move { api::history_local_fresh_async(&tid_bg).await })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        had_local = store.update(cx, |s, cx| {
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.active.as_deref() != Some(tid.as_str())
+                || s.chat_seq != seq
+                || s.has_newer
+            {
+                return !s.messages.is_empty();
+            }
+            match local_res {
+                Ok(mut local) => {
+                    dedupe_messages(&mut local);
+                    let got = !local.is_empty();
+                    if let Some(oldest_ts) = local.first().map(|m| m.ts).filter(|&t| t > 0) {
+                        api::prewarm_older(tid.clone(), oldest_ts);
+                    }
+                    if got {
+                        apply_loaded_messages(s, &tid, local, true, cx);
+                    }
+                    s.loading_chat = !got && is_group;
+                    cx.notify();
+                    got
+                }
+                Err(e) => {
+                    s.loading_chat = false;
+                    s.show_toast(e, true, cx);
+                    false
+                }
+            }
+        });
+    }
 
     // 2a) Tin ghim
     {
@@ -1478,13 +1519,23 @@ async fn load_chat_async_inner(
                             }
                         }
                     }
+                    // Nạp toàn bộ member (name, avatar) vào `user_mini_cache` để các khung chat/nhóm
+                    // dùng chung thành viên hiển thị avatar ngay từ frame đầu (triệt tiêu flicker).
+                    for mm in &g.members {
+                        api::seed_user_mini(&mm.uid, &mm.global, &mm.name, &mm.avatar);
+                    }
                     s.cache_group_info(gtid.clone(), g.clone());
-                    // Đồng bộ avatar/member_avatars/total lên danh sách thread sidebar luôn.
+                    // Đồng bộ avatar/member_avatars/total lên danh sách thread sidebar một cách ổn định
+                    // (không ghi đè xáo trộn `member_avatars` đang hiển thị trừ khi đang trống hoặc thêm mới).
                     if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
                         if !g.avatar.is_empty() && th.avatar.is_empty() {
                             th.avatar = g.avatar.clone();
                         }
-                        if !g.member_avatars.is_empty() {
+                        if !g.member_avatars.is_empty()
+                            && (th.member_avatars.is_empty()
+                                || (th.avatar.is_empty()
+                                    && g.member_avatars.len() > th.member_avatars.len()))
+                        {
                             th.member_avatars = g.member_avatars.clone();
                         }
                         if g.total > 0 {
@@ -1675,7 +1726,7 @@ pub fn sync_thread_preview(store: Entity<AppStore>, tid: &str, text: &str, ts: i
     });
 }
 
-/// Nạp panel Thông tin hội thoại (ảnh/file/link, ghim, nhắc hẹn, thông tin nhóm).
+/// Nạp panel Thông tin hội thoại (ảnh/file/link từ SQLite tức thì, tách riêng HTTP ghim/nhắc hẹn/nhóm).
 pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
     let (sess_gen, tid, is_group) = {
         let s = store.read(cx);
@@ -1693,11 +1744,33 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
             .unwrap_or(false);
         (s.session_gen, tid, is_group)
     };
+    // 1) Kho Ảnh/Video/Tệp/Liên kết đọc thẳng SQLite ở nền — hiện ngay trong ~5-15ms,
+    //    không phải chờ các request HTTP `pinned`/`reminders`/`group_info`.
+    {
+        let store_m = store.clone();
+        let tid_m = tid.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let tid_bg = tid_m.clone();
+            let Ok(media) = spawn_bg(async move { api::media(&tid_bg).await }).await else {
+                return;
+            };
+            store_m.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                if s.active.as_deref() == Some(tid_m.as_str()) {
+                    s.media = media;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    // 2) Ghim, nhắc hẹn và thông tin nhóm (HTTP mạng).
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let Ok((media, pins, reminders, mut group)) = spawn_bg(async move {
+        let Ok((pins, reminders, mut group)) = spawn_bg(async move {
             tokio::join!(
-                api::media(&tid_bg),
                 api::pinned(&tid_bg),
                 api::reminders(&tid_bg),
                 async {
@@ -1718,7 +1791,6 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
                 return;
             }
             if s.active.as_deref() == Some(tid.as_str()) {
-                s.media = media;
                 s.pinned = pins;
                 s.reminders = reminders;
                 if is_group {
@@ -2160,7 +2232,10 @@ pub fn send_text_payload(
             q
         });
 
-        let ts = now_ms();
+        // Kẹp `ts` lạc quan luôn >= `max_ts + 1` của danh sách hiện tại để lệch đồng hồ máy tính
+        // so với server Zalo KHÔNG BAO GIỜ đẩy tin vừa gửi lên trên tin cũ rồi nhảy thứ tự khi echo về.
+        let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+        let ts = now_ms().max(max_existing_ts.saturating_add(1));
         let pending_id = format!("pending-{ts}");
         let opt_quote_meta = quote
             .as_ref()
@@ -2216,16 +2291,37 @@ pub fn send_text_payload(
             ..Default::default()
         });
         s.messages.sort_by_key(|m| m.ts);
+        s.bump_messages_rev();
         s.scroll_seq = s.scroll_seq.saturating_add(1);
         s.at_bottom = true;
         cx.emit(AppEvent::ScrollChatBottom);
         sync_thread_preview_in_store(s, &tid, &text, ts);
         cx.notify();
 
-        Some((s.session_gen, tid, text, quote, rich_styles, pending_id))
+        let is_group_thread = s.threads.iter().any(|t| t.id == tid && t.group);
+        let mentions = if is_group_thread {
+            let members = if s.group_info.id == tid {
+                s.group_info.members.as_slice()
+            } else {
+                &[]
+            };
+            build_group_mentions_json(&text, members)
+        } else {
+            None
+        };
+
+        Some((
+            s.session_gen,
+            tid,
+            text,
+            quote,
+            mentions,
+            rich_styles,
+            pending_id,
+        ))
     });
 
-    let Some((sess_gen, tid, text, quote, rich_styles, pending_id)) = prepared else {
+    let Some((sess_gen, tid, text, quote, mentions, rich_styles, pending_id)) = prepared else {
         return;
     };
 
@@ -2238,11 +2334,19 @@ pub fn send_text_payload(
         let tid_bg = tid.clone();
         let text_bg = text.clone();
         let (sent_res, quote_fallback_used) = spawn_bg(async move {
-            if let Some(styles) = rich_styles {
-                match api::send_text_styled(&tid_bg, &text_bg, quote.clone(), Some(styles)).await {
+            if rich_styles.is_some() || mentions.is_some() {
+                match api::send_text_full(
+                    &tid_bg,
+                    &text_bg,
+                    quote.clone(),
+                    mentions.clone(),
+                    rich_styles.clone(),
+                )
+                .await
+                {
                     Ok(ids) => (Ok(ids), false),
                     Err(_) if quote.is_some() => (
-                        api::send_text_styled(&tid_bg, &text_bg, None, None).await,
+                        api::send_text_full(&tid_bg, &text_bg, None, mentions, rich_styles).await,
                         true,
                     ),
                     Err(e) => (Err(e), false),
@@ -2286,8 +2390,15 @@ pub fn send_text_payload(
                             m.failed = false;
                         }
                         dedupe_messages(&mut s.messages);
+                        s.bump_messages_rev();
+                        if !s.has_newer {
+                            api::update_thread_msg_cache(&tid, &s.messages);
+                        } else {
+                            api::invalidate_thread_msg_cache(&tid);
+                        }
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
                     }
-                    api::invalidate_thread_msg_cache(&tid);
                 }
                 Err(e) => {
                     if s.active.as_deref() == Some(tid.as_str()) {
@@ -2295,6 +2406,7 @@ pub fn send_text_payload(
                             m.pending = false;
                             m.failed = true;
                         }
+                        s.bump_messages_rev();
                     }
                     s.show_toast(e, true, cx);
                 }
@@ -3564,8 +3676,8 @@ pub fn save_media_item_to_cloud_now(
                     }
                     let msg = i18n::t(
                         s.lang(),
-                        "Đã lưu vào My Documents (Cloud)",
-                        "Saved to My Documents (Cloud)",
+                        "Đã lưu vào My Documents",
+                        "Saved to My Documents",
                     );
                     s.show_toast(msg, false, cx);
                 });
@@ -3575,7 +3687,11 @@ pub fn save_media_item_to_cloud_now(
                     if !s.logged_in || s.session_gen != sess_gen {
                         return;
                     }
-                    let prefix = i18n::t(s.lang(), "Lưu vào Cloud lỗi", "Failed to save to Cloud");
+                    let prefix = i18n::t(
+                        s.lang(),
+                        "Lưu vào My Documents lỗi",
+                        "Failed to save to My Documents",
+                    );
                     s.show_toast(format!("{prefix}: {e}"), true, cx);
                 });
             }
@@ -3597,8 +3713,8 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
         store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),
-                "Không có URL media để lưu vào Cloud",
-                "No media URL to save to Cloud",
+                "Không có URL media để lưu vào My Documents",
+                "No media URL to save to My Documents",
             );
             s.show_toast(msg, true, cx);
         });
@@ -3665,8 +3781,8 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
                     }
                     let msg = i18n::t(
                         s.lang(),
-                        "Đã lưu vào My Documents (Cloud)",
-                        "Saved to My Documents (Cloud)",
+                        "Đã lưu vào My Documents",
+                        "Saved to My Documents",
                     );
                     s.show_toast(msg, false, cx);
                 });
@@ -3676,7 +3792,11 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
                     if !s.logged_in || s.session_gen != sess_gen {
                         return;
                     }
-                    let prefix = i18n::t(s.lang(), "Lưu vào Cloud lỗi", "Failed to save to Cloud");
+                    let prefix = i18n::t(
+                        s.lang(),
+                        "Lưu vào My Documents lỗi",
+                        "Failed to save to My Documents",
+                    );
                     s.show_toast(format!("{prefix}: {e}"), true, cx);
                 });
             }
@@ -5793,5 +5913,127 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
             });
         })
         .detach();
+    }
+}
+
+/// Phân tích span `mentionInfo` chuẩn Zalo (`[{uid, pos, len, type}]` theo đơn vị UTF-16)
+/// cho `@All` / `@Mọi người` (`uid = "-1", type = 1`) và `@<Tên thành viên>` (`type = 0`).
+pub(crate) fn build_group_mentions_json(
+    text: &str,
+    members: &[api::GroupMember],
+) -> Option<serde_json::Value> {
+    if !text.contains('@') {
+        return None;
+    }
+    let mut sorted: Vec<(&str, &str)> = members
+        .iter()
+        .filter_map(|m| {
+            let name = m.name.trim();
+            let uid = m.uid.trim();
+            (!name.is_empty() && !uid.is_empty()).then_some((name, uid))
+        })
+        .collect();
+    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let is_before_ok = |idx: usize| -> bool {
+        if idx == 0 {
+            return true;
+        }
+        text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    };
+    let is_after_ok = |end: usize| -> bool {
+        if end >= text.len() {
+            return true;
+        }
+        text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    };
+
+    let mut items = Vec::new();
+    let mut scan = 0usize;
+    while let Some(rel) = text[scan..].find('@') {
+        let at_idx = scan + rel;
+        if !is_before_ok(at_idx) {
+            scan = at_idx + 1;
+            continue;
+        }
+        let after_at = at_idx + 1;
+        let rest = &text[after_at..];
+
+        let mut matched: Option<(usize, &str, i32)> = None;
+        for &(name, uid) in &sorted {
+            if rest.starts_with(name) {
+                let end_b = after_at + name.len();
+                if is_after_ok(end_b) {
+                    matched = Some((end_b, uid, 0));
+                    break;
+                }
+            }
+        }
+        for all_tok in ["Mọi người", "All", "all"] {
+            if rest.len() >= all_tok.len()
+                && rest.is_char_boundary(all_tok.len())
+                && rest[..all_tok.len()].eq_ignore_ascii_case(all_tok)
+            {
+                let end_b = after_at + all_tok.len();
+                let better = matched.as_ref().is_none_or(|(m_end, _, _)| end_b > *m_end);
+                if better && is_after_ok(end_b) {
+                    matched = Some((end_b, "-1", 1));
+                }
+            }
+        }
+
+        if let Some((end_b, uid, kind)) = matched {
+            let pos_u16 = text[..at_idx].encode_utf16().count();
+            let len_u16 = text[at_idx..end_b].encode_utf16().count();
+            items.push(json!({
+                "uid": uid,
+                "pos": pos_u16,
+                "len": len_u16,
+                "type": kind,
+            }));
+            scan = end_b;
+        } else {
+            scan = after_at;
+        }
+    }
+
+    if items.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Array(items))
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::build_group_mentions_json;
+    use crate::api::GroupMember;
+
+    #[test]
+    fn builds_utf16_group_mentions_for_all_and_members() {
+        let members = vec![GroupMember {
+            uid: "222".into(),
+            name: "Nguyễn Toàn".into(),
+            avatar: String::new(),
+            admin: false,
+            global: String::new(),
+        }];
+        let txt = "😄 @All họp với @Nguyễn Toàn nhé";
+        let res = build_group_mentions_json(txt, &members).expect("mentions");
+        let arr = res.as_array().expect("array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["uid"], "-1");
+        assert_eq!(arr[0]["type"], 1);
+        assert_eq!(arr[0]["pos"], 3);
+        assert_eq!(arr[0]["len"], 4);
+        assert_eq!(arr[1]["uid"], "222");
+        assert_eq!(arr[1]["type"], 0);
+        assert_eq!(arr[1]["len"], "@Nguyễn Toàn".encode_utf16().count());
     }
 }

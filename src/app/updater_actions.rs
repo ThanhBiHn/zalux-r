@@ -79,10 +79,15 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
                 match result {
                     Ok(CheckOutcome::Available(rel)) => {
                         s.update_state.last_checked_hm = Some(hm);
+                        s.update_state.latest_known_version = Some(rel.version.clone());
                         s.update_state.phase = UpdatePhase::Available(*rel);
                     }
                     Ok(CheckOutcome::UpToDate) => {
                         s.update_state.last_checked_hm = Some(hm);
+                        if s.update_state.latest_known_version.is_none() {
+                            s.update_state.latest_known_version =
+                                Some(updater::CURRENT_VERSION.to_string());
+                        }
                         s.update_state.phase = UpdatePhase::UpToDate;
                     }
                     Err(err) => {
@@ -91,6 +96,57 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
                         } else {
                             tracing::debug!("[updater] background check skipped/failed: {err}");
                         }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+/// Tải lịch sử các bản phát hành từ GitHub Releases trên luồng nền (Tokio)
+/// để xem Release Notes dạng diff ngay trong ứng dụng.
+pub fn load_releases_history(store: Entity<AppStore>, force: bool, cx: &mut App) {
+    {
+        let s = store.read(cx);
+        if s.update_state.releases_loading {
+            return;
+        }
+        if !force && !s.update_state.releases.is_empty() {
+            return;
+        }
+    }
+    store.update(cx, |s, cx| {
+        s.update_state.releases_loading = true;
+        s.update_state.releases_error = None;
+        cx.notify();
+    });
+
+    let handle = spawn_bg(async move { updater::fetch_releases_history().await });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = match handle.await {
+            Ok(r) => r,
+            Err(e) => Err(format!("Không tải được lịch sử phát hành: {e}")),
+        };
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.update_state.releases_loading = false;
+                match res {
+                    Ok(list) => {
+                        if let Some(top) = list
+                            .iter()
+                            .find(|r| !r.prerelease)
+                            .or_else(|| list.first())
+                        {
+                            s.update_state.latest_known_version = Some(top.version.clone());
+                        }
+                        s.update_state.releases = list;
+                        s.update_state.releases_error = None;
+                    }
+                    Err(err) => {
+                        s.update_state.releases_error = Some(err);
                     }
                 }
                 cx.notify();

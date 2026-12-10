@@ -3,8 +3,87 @@
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
 
-use gpui::{App, Hsla, Window};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use gpui::{App, FontFallbacks, Hsla, Window, WindowAppearance};
 use gpui_component::{Theme, ThemeMode};
+
+/// Phông chữ hệ thống mặc định sắc nét chuẩn bản địa (giống Chrome / Antigravity):
+/// - Windows: `"Segoe UI"` (TrueType hinting gốc cho DirectWrite / ClearType)
+/// - macOS: `".AppleSystemUIFont"` (SF Pro)
+/// - Linux: `"Inter"`
+#[cfg(target_os = "windows")]
+pub const NATIVE_UI_FONT_FAMILY: &str = "Segoe UI";
+#[cfg(target_os = "macos")]
+pub const NATIVE_UI_FONT_FAMILY: &str = ".AppleSystemUIFont";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const NATIVE_UI_FONT_FAMILY: &str = "Inter";
+
+static SYSTEM_LIGHT_APPEARANCE: AtomicBool = AtomicBool::new(false);
+// 0 = unsynced, 1 = dark, 2 = light
+static SYNCED_THEME_STATE: AtomicU8 = AtomicU8::new(0);
+// 0 = system (native), 1 = Inter, 2 = Be Vietnam Pro
+static ACTIVE_FONT_PREF: AtomicU8 = AtomicU8::new(0);
+
+/// Cập nhật lựa chọn phông chữ toàn cục (`"system"` | `"inter"` | `"be_vietnam_pro"`).
+pub fn set_ui_font_pref(pref: &str) {
+    let code = match pref.trim() {
+        "inter" => 1,
+        "be_vietnam_pro" => 2,
+        _ => 0,
+    };
+    ACTIVE_FONT_PREF.store(code, Ordering::Relaxed);
+}
+
+/// Tên họ phông chữ đang áp dụng cho mọi cửa sổ GPUI.
+#[inline]
+pub fn current_ui_font_family() -> &'static str {
+    match ACTIVE_FONT_PREF.load(Ordering::Relaxed) {
+        1 => "Inter",
+        2 => "Be Vietnam Pro",
+        _ => NATIVE_UI_FONT_FAMILY,
+    }
+}
+
+/// Nạp sẵn 8 face tĩnh OFL (4 Inter + 4 Be Vietnam Pro) để người dùng đổi phông tức thì
+/// trong Cài đặt → Chung mà không phụ thuộc font cài sẵn trên máy.
+pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Inter-Bold.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/BeVietnamPro-Bold.ttf")),
+    ]
+}
+
+/// Shared emoji & symbol fallback chain prioritizing the synthesized Zalo Emoji `sbix` font.
+pub fn emoji_font_fallbacks() -> FontFallbacks {
+    FontFallbacks::from_fonts(vec![
+        "Zalo Emoji".into(),
+        "Segoe UI Emoji".into(),
+        "Twemoji".into(),
+        "Twitter Color Emoji".into(),
+        "Apple Color Emoji".into(),
+        "Noto Emoji".into(),
+        "Noto Sans Symbols 2".into(),
+        "Noto Sans Symbols".into(),
+        "Symbola".into(),
+    ])
+}
+
+/// Update the cached OS appearance so `"system"` theme resolves dynamically to light or dark.
+pub fn sync_window_appearance(appearance: WindowAppearance) -> bool {
+    let is_light = matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    );
+    SYSTEM_LIGHT_APPEARANCE.swap(is_light, Ordering::Relaxed) != is_light
+}
 
 /// Chuyển mã màu RGB 24-bit (vd `0x070a10`) thành `gpui::Hsla` (alpha = 1.0).
 #[inline]
@@ -65,10 +144,12 @@ pub struct Palette {
 #[allow(dead_code)]
 pub type ThemePalette = Palette;
 
-/// Kiểm tra chuỗi cấu hình theme có đang là chế độ sáng (`"light"`) hay không.
+/// Returns whether the configured theme (`"light"`, `"dark"`, or `"system"`) resolves to light mode.
 #[inline]
 pub fn is_light_theme(theme: &str) -> bool {
-    theme.trim().eq_ignore_ascii_case("light")
+    let t = theme.trim();
+    t.eq_ignore_ascii_case("light")
+        || (t.eq_ignore_ascii_case("system") && SYSTEM_LIGHT_APPEARANCE.load(Ordering::Relaxed))
 }
 
 /// Bảng màu Obsidian Dark (mặc định).
@@ -179,25 +260,92 @@ pub fn msg_font_px(size: &str) -> f32 {
 /// An toàn để gọi nhiều lần: chỉ gọi `Theme::change` khi `mode` thực sự thay đổi
 /// nhằm tránh làm mới cửa sổ thừa mỗi frame.
 pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &mut App) {
-    let target = if is_light_theme(theme) {
+    if let Some(win) = window.as_deref() {
+        sync_window_appearance(win.appearance());
+    }
+    let light = is_light_theme(theme);
+    let target = if light {
         ThemeMode::Light
     } else {
         ThemeMode::Dark
     };
-    let needs_change = cx
+    let target_tag: u8 = if light { 2 } else { 1 };
+    let mode_changed = cx
         .try_global::<Theme>()
         .map(|t| t.mode != target)
         .unwrap_or(true);
-    if needs_change {
+    if mode_changed {
         Theme::change(target, window, cx);
     }
-    #[cfg(target_os = "linux")]
-    if cx.has_global::<Theme>() {
-        let th = gpui_component::Theme::global_mut(cx);
-        if th.font_family.as_ref() != "Inter" {
-            th.font_family = "Inter".into();
-        }
+    let active_font = current_ui_font_family();
+    if cx.has_global::<Theme>()
+        && (mode_changed
+            || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
+            || Theme::global(cx).font_family.as_ref() != active_font)
+    {
+        let pal = if light {
+            light_palette()
+        } else {
+            dark_palette()
+        };
+        Theme::update(cx, |th| {
+            th.font_family = active_font.into();
+            apply_component_palette(th, pal);
+        });
+        SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
     }
+}
+
+fn apply_component_palette(th: &mut Theme, pal: Palette) {
+    let c = &mut th.colors;
+    c.background = pal.bg;
+    c.foreground = pal.text;
+    c.border = pal.border;
+    c.input = pal.border_strong;
+    c.ring = pal.accent;
+    c.caret = pal.accent_fg;
+    c.selection = pal.accent_soft;
+    c.accent = pal.surface3;
+    c.accent_foreground = pal.text;
+    c.muted = pal.surface2;
+    c.muted_foreground = pal.muted;
+    c.popover = pal.surface;
+    c.popover_foreground = pal.text;
+    c.primary = pal.accent;
+    c.primary_hover = pal.accent2;
+    c.primary_active = pal.accent;
+    c.primary_foreground = pal.accent_ink;
+    c.secondary = pal.surface2;
+    c.secondary_hover = pal.surface3;
+    c.secondary_active = pal.surface3;
+    c.secondary_foreground = pal.text2;
+    c.danger = pal.danger;
+    c.danger_hover = pal.danger;
+    c.danger_active = pal.danger;
+    c.danger_foreground = pal.accent_ink;
+    c.link = pal.accent_fg;
+    c.link_hover = pal.accent2;
+    c.link_active = pal.accent;
+    c.list = pal.bg2;
+    c.list_hover = pal.hover_subtle;
+    c.list_active = pal.accent_soft;
+    c.list_active_border = pal.accent;
+    c.sidebar = pal.bg2;
+    c.sidebar_foreground = pal.text;
+    c.sidebar_border = pal.border;
+    c.sidebar_accent = pal.surface2;
+    c.sidebar_accent_foreground = pal.text;
+    c.scrollbar = gpui::transparent_black();
+    c.scrollbar_thumb = if pal.is_dark {
+        hexa(0x94a3b8, 0.28)
+    } else {
+        hexa(0x0f172a, 0.22)
+    };
+    c.scrollbar_thumb_hover = if pal.is_dark {
+        hexa(0xb8c5d9, 0.44)
+    } else {
+        hexa(0x0f172a, 0.38)
+    };
 }
 
 #[cfg(test)]
@@ -229,5 +377,33 @@ mod tests {
         assert!((opaque.a - 1.0).abs() < 1e-4);
         let soft = hexa(0x0b7cff, 0.16);
         assert!((soft.a - 0.16).abs() < 1e-4);
+    }
+
+    #[test]
+    fn system_theme_follows_window_appearance() {
+        sync_window_appearance(WindowAppearance::Light);
+        assert!(is_light_theme("system"));
+        assert!(!palette("system").is_dark);
+
+        sync_window_appearance(WindowAppearance::Dark);
+        assert!(!is_light_theme("system"));
+        assert!(palette("system").is_dark);
+    }
+
+    #[test]
+    fn bundled_ui_fonts_are_valid_ttf_faces() {
+        set_ui_font_pref("system");
+        assert_eq!(current_ui_font_family(), NATIVE_UI_FONT_FAMILY);
+        set_ui_font_pref("inter");
+        assert_eq!(current_ui_font_family(), "Inter");
+        set_ui_font_pref("be_vietnam_pro");
+        assert_eq!(current_ui_font_family(), "Be Vietnam Pro");
+        set_ui_font_pref("system");
+        let fonts = bundled_ui_fonts();
+        assert_eq!(fonts.len(), 8);
+        for data in fonts {
+            assert!(data.len() > 32_768);
+            assert!(data.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+        }
     }
 }

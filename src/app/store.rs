@@ -38,6 +38,7 @@ pub struct AppStore {
     pub threads: Vec<api::Thread>,
     pub active: Option<String>,
     pub messages: Vec<api::Message>,
+    pub messages_rev: u64,
     pub loading_threads: bool,
     pub loading_chat: bool,
     pub chat_seq: u64,
@@ -244,6 +245,11 @@ pub struct AppStore {
 impl EventEmitter<AppEvent> for AppStore {}
 
 impl AppStore {
+    #[inline]
+    pub fn bump_messages_rev(&mut self) {
+        self.messages_rev = self.messages_rev.wrapping_add(1);
+    }
+
     pub fn new() -> Self {
         let dir = system::window_state::shell_data_dir();
         let settings = system::window_state::load_shell_settings(&dir);
@@ -273,6 +279,7 @@ impl AppStore {
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),
+            messages_rev: 0,
             loading_threads: false,
             loading_chat: false,
             chat_seq: 0,

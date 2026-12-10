@@ -80,6 +80,7 @@ fn apply_shell_patch(
 ) {
     let next = SystemManager::update_shell_settings(patch);
     let theme_now = next.theme.clone();
+    crate::ui::theme::set_ui_font_pref(&next.font_family);
     store.update(cx, |s, cx| {
         s.shell_settings = next;
         cx.notify();
@@ -169,11 +170,28 @@ fn grouped_toggle_row(
     row.into_any_element()
 }
 
-fn kbd_chip(keys: &'static str, label: &'static str, pal: Palette) -> AnyElement {
+fn kbd_row(label: &'static str, keys: &'static str, pal: Palette) -> AnyElement {
     div()
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(pal.surface2)
+        .border_1()
+        .border_color(pal.line_soft)
         .flex()
         .items_center()
-        .gap(px(7.0))
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(pal.text2)
+                .whitespace_nowrap()
+                .truncate()
+                .child(label),
+        )
         .child(
             div()
                 .px(px(6.5))
@@ -184,18 +202,136 @@ fn kbd_chip(keys: &'static str, label: &'static str, pal: Palette) -> AnyElement
                 .border_color(pal.border_strong)
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.text2)
+                .text_color(pal.text)
                 .whitespace_nowrap()
+                .flex_shrink_0()
                 .child(keys),
         )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(pal.muted)
-                .whitespace_nowrap()
-                .child(label),
-        )
         .into_any_element()
+}
+
+fn clean_inline_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            continue;
+        }
+        if c == '`' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn render_release_markdown(body: &str, pal: Palette, lang: Lang) -> AnyElement {
+    let mut col = div().w_full().flex().flex_col().gap(px(5.0));
+    let mut has_any = false;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line == "---" || line == "***" {
+            continue;
+        }
+        has_any = true;
+        if let Some(rest) = line.strip_prefix("### ") {
+            col = col.child(
+                div()
+                    .mt(px(4.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.accent_fg)
+                    .whitespace_normal()
+                    .child(clean_inline_md(rest.trim())),
+            );
+        } else if let Some(rest) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
+            col = col.child(
+                div()
+                    .mt(px(6.0))
+                    .pb(px(3.0))
+                    .border_b_1()
+                    .border_color(pal.line_soft)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.text)
+                    .whitespace_normal()
+                    .child(clean_inline_md(rest.trim())),
+            );
+        } else if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            let cleaned = clean_inline_md(rest.trim());
+            let lc = cleaned.to_ascii_lowercase();
+            let (marker, marker_color) = if lc.starts_with("fix")
+                || lc.contains("sửa")
+                || lc.contains("khắc phục")
+                || lc.contains("bug")
+            {
+                ("~", pal.accent_fg)
+            } else if lc.starts_with("sec") || lc.contains("bảo mật") {
+                ("!", pal.amber)
+            } else {
+                ("+", pal.green)
+            };
+            col = col.child(
+                div()
+                    .w_full()
+                    .pl(px(4.0))
+                    .flex()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(16.0))
+                            .mt(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(pal.surface2)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(marker_color)
+                            .flex_shrink_0()
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(pal.text2)
+                            .whitespace_normal()
+                            .child(cleaned),
+                    ),
+            );
+        } else {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .whitespace_normal()
+                    .child(clean_inline_md(line)),
+            );
+        }
+    }
+    if !has_any {
+        col = col.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Không có ghi chú phát hành chi tiết cho phiên bản này.",
+                    "No detailed release notes for this version.",
+                )),
+        );
+    }
+    col.into_any_element()
 }
 
 fn footer_link(
@@ -350,9 +486,10 @@ fn seg_btn(
     btn.child(label).into_any_element()
 }
 
-fn inline_seg_card(
+fn grouped_seg_row(
     kind: IconKind,
     title: &'static str,
+    with_top_divider: bool,
     pal: Palette,
     options: Vec<AnyElement>,
 ) -> AnyElement {
@@ -379,11 +516,10 @@ fn inline_seg_card(
     div()
         .w_full()
         .px(px(12.0))
-        .py(px(8.0))
-        .rounded(px(12.0))
-        .bg(pal.surface)
-        .border_1()
-        .border_color(pal.border)
+        .py(px(7.5))
+        .when(with_top_divider, |d| {
+            d.border_t_1().border_color(pal.line_soft)
+        })
         .flex()
         .items_center()
         .justify_between()
@@ -396,7 +532,7 @@ fn inline_seg_card(
                 .min_w_0()
                 .child(
                     div()
-                        .size(px(30.0))
+                        .size(px(28.0))
                         .rounded(px(8.0))
                         .bg(pal.accent_soft)
                         .border_1()
@@ -527,6 +663,10 @@ pub struct SettingsModalView {
     qr_input: Entity<InputState>,
     qr_edit_input: Entity<InputState>,
     editing_qr_idx: Option<usize>,
+    release_preview_open: bool,
+    release_diff_only: bool,
+    selected_release_tag: Option<String>,
+    font_dropdown_open: bool,
     last_lang: Lang,
     _subs: Vec<Subscription>,
 }
@@ -603,6 +743,10 @@ impl SettingsModalView {
             qr_input,
             qr_edit_input,
             editing_qr_idx: None,
+            release_preview_open: false,
+            release_diff_only: true,
+            selected_release_tag: None,
+            font_dropdown_open: false,
             last_lang: lang,
             _subs: subs,
         }
@@ -612,6 +756,8 @@ impl SettingsModalView {
         sound::stop_preview();
         self.playing_file = None;
         self.editing_qr_idx = None;
+        self.release_preview_open = false;
+        self.font_dropdown_open = false;
         self.store.update(cx, |s, cx| {
             s.settings_open = false;
             s.settings_target_tab = None;
@@ -627,7 +773,17 @@ impl SettingsModalView {
         if tab != SettingsTab::QuickReply {
             self.editing_qr_idx = None;
         }
+        self.font_dropdown_open = false;
         self.tab = tab;
+        if tab == SettingsTab::System {
+            updater_actions::load_releases_history(self.store.clone(), false, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_release_preview(&mut self, cx: &mut Context<Self>) {
+        self.release_preview_open = true;
+        updater_actions::load_releases_history(self.store.clone(), false, cx);
         cx.notify();
     }
 
@@ -748,16 +904,21 @@ impl SettingsModalView {
         lang: Lang,
         cfg: &window_state::ShellSettings,
         pal: Palette,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let cur_lang = lang.code();
         let cur_theme = cfg.theme.clone();
         let cur_font = cfg.font_size.clone();
+        let cur_font_fam = cfg.font_family.clone();
 
         let st_th_dark = self.store.clone();
         let st_th_light = self.store.clone();
         let st_th_sys = self.store.clone();
         let st_lang_vi = self.store.clone();
         let st_lang_en = self.store.clone();
+        let st_ff_sys = self.store.clone();
+        let st_ff_inter = self.store.clone();
+        let st_ff_bvp = self.store.clone();
         let st_fn_sm = self.store.clone();
         let st_fn_md = self.store.clone();
         let st_fn_lg = self.store.clone();
@@ -766,18 +927,19 @@ impl SettingsModalView {
         let st_preview = self.store.clone();
         let st_focus = self.store.clone();
 
-        div()
+        let appearance_group = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(section_title(
-                t(lang, "Giao diện & hiển thị", "Appearance & display"),
-                pal,
-            ))
             // 1. Ngôn ngữ giao diện (Tiếng Việt / English)
-            .child(inline_seg_card(
+            .child(grouped_seg_row(
                 IconKind::Globe,
                 t(lang, "Ngôn ngữ", "Language"),
+                false,
                 pal,
                 vec![
                     seg_btn(
@@ -813,7 +975,7 @@ impl SettingsModalView {
                 ],
             ))
             // 2. Giao diện (Tối / Sáng / Hệ thống) kèm icon Moon / Sun / Monitor
-            .child(inline_seg_card(
+            .child(grouped_seg_row(
                 if cur_theme == "light" {
                     IconKind::Sun
                 } else if cur_theme == "system" {
@@ -822,6 +984,7 @@ impl SettingsModalView {
                     IconKind::Moon
                 },
                 t(lang, "Giao diện", "Theme"),
+                true,
                 pal,
                 vec![
                     seg_btn(
@@ -871,10 +1034,226 @@ impl SettingsModalView {
                     ),
                 ],
             ))
-            // 3. Cỡ chữ tin nhắn (Nhỏ / Vừa / Lớn)
-            .child(inline_seg_card(
+            // 3. Phông chữ giao diện dạng Dropdown popup nổi gọn gàng (cùng bề rộng với nút chọn, không đẩy bố cục)
+            .child({
+                let font_choices: [(&'static str, &'static str); 3] = [
+                    (
+                        "system",
+                        #[cfg(target_os = "windows")]
+                        if lang.is_en() { "System (Segoe UI)" } else { "Hệ thống (Segoe UI)" },
+                        #[cfg(target_os = "macos")]
+                        if lang.is_en() { "System (SF Pro)" } else { "Hệ thống (SF Pro)" },
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        if lang.is_en() { "System" } else { "Hệ thống" },
+                    ),
+                    ("inter", "Inter"),
+                    ("be_vietnam_pro", "Be Vietnam Pro"),
+                ];
+                let active_key = if cur_font_fam.is_empty() {
+                    "system"
+                } else {
+                    cur_font_fam.as_str()
+                };
+                let active_label = font_choices
+                    .iter()
+                    .find(|(k, _)| *k == active_key)
+                    .map(|(_, l)| *l)
+                    .unwrap_or(t(lang, "Hệ thống", "System"));
+                let dd_open = self.font_dropdown_open;
+                let view_toggle = cx.entity().clone();
+                let view_out = cx.entity().clone();
+                let dd_w = px(200.0);
+
+                let mut dd_wrap = div()
+                    .relative()
+                    .w(dd_w)
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("set-font-dd-btn")
+                            .w(dd_w)
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(if pal.is_dark {
+                                hexa(0x080c14, 0.55)
+                            } else {
+                                pal.surface2
+                            })
+                            .border_1()
+                            .border_color(if dd_open { pal.accent } else { pal.border })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(pal.accent))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                view_toggle.update(cx, |this, cx| {
+                                    this.font_dropdown_open = !this.font_dropdown_open;
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(active_label),
+                            )
+                            .child(icon(
+                                if dd_open {
+                                    IconKind::ChevronUp
+                                } else {
+                                    IconKind::ChevronDown
+                                },
+                                14.0,
+                                pal.muted,
+                            )),
+                    );
+
+                if dd_open {
+                    let st_choices = [st_ff_sys, st_ff_inter, st_ff_bvp];
+                    let mut popup = div()
+                        .id("set-font-dd-popup")
+                        .occlude()
+                        .absolute()
+                        .top(px(34.0))
+                        .right_0()
+                        .w(dd_w)
+                        .p(px(4.0))
+                        .rounded(px(10.0))
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down_out(move |_, _, cx| {
+                            view_out.update(cx, |this, cx| {
+                                if this.font_dropdown_open {
+                                    this.font_dropdown_open = false;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    for ((fkey, flabel), st_pick) in
+                        font_choices.into_iter().zip(st_choices.into_iter())
+                    {
+                        let is_sel = active_key == fkey;
+                        let view_close = cx.entity().clone();
+                        popup = popup.child(
+                            div()
+                                .id(SharedString::from(format!("set-ff-opt-{fkey}")))
+                                .w_full()
+                                .px(px(9.0))
+                                .py(px(6.5))
+                                .rounded(px(7.0))
+                                .bg(if is_sel {
+                                    pal.accent_soft
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface2))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    apply_shell_patch(
+                                        &st_pick,
+                                        json!({ "font_family": fkey }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                    view_close.update(cx, |this, cx| {
+                                        this.font_dropdown_open = false;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_sel {
+                                            pal.accent_fg
+                                        } else {
+                                            pal.text
+                                        })
+                                        .truncate()
+                                        .child(flabel),
+                                )
+                                .when(is_sel, |d| {
+                                    d.child(icon(IconKind::Check, 13.5, pal.accent_fg))
+                                }),
+                        );
+                    }
+                    dd_wrap = dd_wrap.child(gpui::deferred(popup).with_priority(72));
+                }
+
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .px(px(12.0))
+                    .py(px(7.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(hexa(0x3f9bff, 0.24))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Sparkles, 15.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Phông chữ", "Font")),
+                            ),
+                    )
+                    .child(dd_wrap)
+            })
+            // 4. Cỡ chữ tin nhắn (Nhỏ / Vừa / Lớn)
+            .child(grouped_seg_row(
                 IconKind::Sliders,
                 t(lang, "Cỡ chữ tin nhắn", "Font size"),
+                true,
                 pal,
                 vec![
                     seg_btn(
@@ -923,16 +1302,18 @@ impl SettingsModalView {
                         },
                     ),
                 ],
-            ))
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .child(section_title(
-                        t(lang, "Soạn thảo & thông báo", "Messaging & notifications"),
-                        pal,
-                    )),
-            )
-            .child(toggle_row(
+            ));
+
+        let messaging_group = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
                 "set-send-enter",
                 IconKind::Send,
                 t(lang, "Nhấn Enter để gửi tin nhắn", "Press Enter to send"),
@@ -951,12 +1332,13 @@ impl SettingsModalView {
                 },
                 cfg.send_on_enter,
                 false,
+                false,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_enter, json!({ "send_on_enter": v }), Some(window), cx);
                 },
             ))
-            .child(toggle_row(
+            .child(grouped_toggle_row(
                 "set-notifications",
                 IconKind::Bell,
                 t(lang, "Thông báo desktop", "Desktop notifications"),
@@ -967,12 +1349,13 @@ impl SettingsModalView {
                 ),
                 cfg.notifications,
                 false,
+                true,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_noti, json!({ "notifications": v }), Some(window), cx);
                 },
             ))
-            .child(toggle_row(
+            .child(grouped_toggle_row(
                 "set-notify-hide",
                 IconKind::EyeOff,
                 t(lang, "Ẩn nội dung trên thông báo", "Hide message preview"),
@@ -983,6 +1366,7 @@ impl SettingsModalView {
                 ),
                 cfg.notify_hide_preview,
                 !cfg.notifications,
+                true,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(
@@ -993,7 +1377,7 @@ impl SettingsModalView {
                     );
                 },
             ))
-            .child(toggle_row(
+            .child(grouped_toggle_row(
                 "set-notify-focus",
                 IconKind::Chat,
                 t(
@@ -1008,6 +1392,7 @@ impl SettingsModalView {
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
+                true,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(
@@ -1017,11 +1402,34 @@ impl SettingsModalView {
                         cx,
                     );
                 },
-            ))
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
             .child(section_title(
-                t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
+                t(lang, "Giao diện & hiển thị", "Appearance & display"),
                 pal,
             ))
+            .child(appearance_group)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(lang, "Soạn thảo & thông báo", "Messaging & notifications"),
+                        pal,
+                    )),
+            )
+            .child(messaging_group)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
+                        pal,
+                    )),
+            )
             .child({
                 let eff_dir = window_state::effective_download_dir();
                 let eff_str = eff_dir.to_string_lossy().to_string();
@@ -2039,6 +2447,7 @@ impl SettingsModalView {
         cfg: &window_state::ShellSettings,
         upd: &UpdateState,
         pal: Palette,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
             div()
@@ -2337,6 +2746,24 @@ impl SettingsModalView {
             }
         };
 
+        let latest_ver_raw = upd
+            .available_version()
+            .map(ToString::to_string)
+            .or_else(|| upd.latest_known_version.clone());
+        let latest_is_newer = latest_ver_raw
+            .as_deref()
+            .is_some_and(|v| updater::is_newer_version(updater::CURRENT_VERSION, v));
+        let newer_count =
+            updater::releases_newer_than(&upd.releases, updater::CURRENT_VERSION).len();
+        let on_open_notes = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.open_release_preview(cx);
+        });
+        let on_open_notes_row = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.open_release_preview(cx);
+        });
+
         // Tầng 1: Hero Card Phiên bản & Cập nhật
         let mut version_card = div()
             .w_full()
@@ -2344,7 +2771,7 @@ impl SettingsModalView {
             .rounded(px(12.0))
             .bg(pal.surface)
             .border_1()
-            .border_color(if has_notice {
+            .border_color(if has_notice || latest_is_newer {
                 hexa(0x3f9bff, if pal.is_dark { 0.42 } else { 0.36 })
             } else {
                 pal.border
@@ -2365,12 +2792,13 @@ impl SettingsModalView {
                             .min_w(px(0.0))
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap(px(7.0))
+                                    .gap(px(6.0))
                                     .child(
                                         div()
                                             .text_size(px(14.5))
@@ -2379,18 +2807,32 @@ impl SettingsModalView {
                                             .child("Zalux"),
                                     )
                                     .child(pill_badge(
-                                        cur_ver,
-                                        if has_notice {
-                                            pal.accent_soft
+                                        format!(
+                                            "{} {cur_ver}",
+                                            t(lang, "Hiện tại", "Current")
+                                        ),
+                                        pal.surface3,
+                                        pal.text2,
+                                    ))
+                                    .when_some(latest_ver_raw.clone(), |el, lv| {
+                                        let lv_lbl = if latest_is_newer {
+                                            format!("{} v{lv}", t(lang, "Mới", "Latest"))
                                         } else {
-                                            pal.surface3
-                                        },
-                                        if has_notice {
-                                            pal.accent_fg
+                                            format!("{} v{lv}", t(lang, "Mới nhất", "Latest"))
+                                        };
+                                        let (bg, fg) = if latest_is_newer {
+                                            (pal.accent_soft, pal.accent_fg)
                                         } else {
-                                            pal.text2
-                                        },
-                                    )),
+                                            (
+                                                hexa(
+                                                    0x22c55e,
+                                                    if pal.is_dark { 0.18 } else { 0.13 },
+                                                ),
+                                                pal.green,
+                                            )
+                                        };
+                                        el.child(pill_badge(lv_lbl, bg, fg))
+                                    }),
                             )
                             .child(
                                 div()
@@ -2426,8 +2868,43 @@ impl SettingsModalView {
             );
         }
 
-        if let Some(notes) = notes_line {
-            let mut notes_row = div()
+        // Hàng xem Release Notes dạng diff ngay trong ứng dụng (luôn hiện để người dùng click preview)
+        let preview_summary = if let Some(notes) = notes_line {
+            notes
+        } else if upd.releases_loading {
+            t(
+                lang,
+                "Đang tải nhật ký phiên bản từ GitHub Releases…",
+                "Loading release notes from GitHub Releases…",
+            )
+            .to_string()
+        } else if newer_count > 0 {
+            if lang.is_en() {
+                format!("{newer_count} newer release(s) since {cur_ver} · Click to preview diff")
+            } else {
+                format!("Có {newer_count} bản phát hành mới kể từ {cur_ver} · Bấm để xem diff")
+            }
+        } else if let Some(first) = upd.releases.first() {
+            if lang.is_en() {
+                format!("Release notes for {} · Click to preview in app", first.tag)
+            } else {
+                format!(
+                    "Ghi chú phát hành {} · Bấm để xem ngay trong ứng dụng",
+                    first.tag
+                )
+            }
+        } else {
+            t(
+                lang,
+                "Xem thay đổi các phiên bản (Release Notes) ngay trong ứng dụng",
+                "View version release notes & changelog in app",
+            )
+            .to_string()
+        };
+        let _ = release_url_opt;
+        version_card = version_card.child(
+            div()
+                .id("set-sys-release-preview-row")
                 .w_full()
                 .pt(px(8.0))
                 .border_t_1()
@@ -2435,7 +2912,9 @@ impl SettingsModalView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(10.0))
+                .cursor_pointer()
+                .on_click(on_open_notes_row)
                 .child(
                     div()
                         .flex_1()
@@ -2443,33 +2922,32 @@ impl SettingsModalView {
                         .text_size(px(11.5))
                         .text_color(pal.muted)
                         .whitespace_normal()
-                        .child(notes),
-                );
-            if let Some(rel_url) = release_url_opt {
-                notes_row = notes_row.child(
+                        .child(preview_summary),
+                )
+                .child(
                     div()
                         .id("set-sys-release-notes")
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(7.0))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(hexa(0x3f9bff, 0.28))
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.accent_fg)
                         .whitespace_nowrap()
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .hover(move |s| s.underline())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            open_external(&rel_url);
-                        })
-                        .child(t(lang, "Chi tiết", "Details")),
-                );
-            }
-            version_card = version_card.child(notes_row);
-        }
+                        .hover(move |s| s.opacity(0.9))
+                        .on_click(on_open_notes)
+                        .child(t(lang, "Xem Release Notes", "Release Notes")),
+                ),
+        );
 
         let st_auto = self.store.clone();
         let st_upd = self.store.clone();
         let st_tray = self.store.clone();
-        let st_quit = self.store.clone();
 
         // Tầng 2: Khối gộp công tắc Hệ thống (1 khung, kẻ mảnh line_soft)
         let system_group = div()
@@ -2555,69 +3033,50 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt gọn dạng kbd chips + nút Thoát Zalux rõ ràng
+        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zalux thừa)
         let shortcuts_card = div()
             .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
+            .p(px(10.0))
             .rounded(px(12.0))
             .bg(pal.surface)
             .border_1()
             .border_color(pal.border)
             .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_x(px(14.0))
-            .gap_y(px(8.0))
+            .flex_col()
+            .gap(px(8.0))
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_x(px(14.0))
-                    .gap_y(px(8.0))
-                    .child(kbd_chip(
-                        "Ctrl+Shift+P",
+                    .gap(px(8.0))
+                    .child(kbd_row(
                         t(lang, "Thiết lập", "Settings"),
+                        "Ctrl+Shift+P",
                         pal,
                     ))
-                    .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
-                    .child(kbd_chip(
-                        "Ctrl+V",
-                        t(lang, "Dán ảnh / tệp", "Paste media"),
-                        pal,
-                    ))
-                    .child(kbd_chip(
-                        "Ctrl+Q",
-                        t(lang, "Thoát ứng dụng", "Quit app"),
+                    .child(kbd_row(
+                        t(lang, "Tìm hội thoại", "Search chats"),
+                        "Ctrl+K",
                         pal,
                     )),
             )
             .child(
                 div()
-                    .id("set-sys-quit-btn")
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .px(px(11.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.10 }))
-                    .border_1()
-                    .border_color(hexa(0xf05d67, 0.35))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.danger)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hexa(0xf05d67, if pal.is_dark { 0.24 } else { 0.18 })))
-                    .on_click(move |_, _, cx| {
-                        st_quit.update(cx, |_, cx| {
-                            cx.emit(crate::app::AppEvent::QuitApp);
-                        });
-                    })
-                    .child(icon(IconKind::Logout, 13.0, pal.danger))
-                    .child(t(lang, "Thoát Zalux", "Quit Zalux")),
+                    .gap(px(8.0))
+                    .child(kbd_row(
+                        t(lang, "Dán ảnh / tệp", "Paste media"),
+                        "Ctrl+V",
+                        pal,
+                    ))
+                    .child(kbd_row(
+                        t(lang, "Thoát ứng dụng", "Quit app"),
+                        "Ctrl+Q",
+                        pal,
+                    )),
             );
 
         // Tầng 3: Footer gọn — hàng link (3) nằm trên dòng disclaimer (4)
@@ -2683,9 +3142,518 @@ impl SettingsModalView {
                     .child(section_title(t(lang, "Phím tắt", "Shortcuts"), pal)),
             )
             .child(shortcuts_card)
-            .child(div().flex_1().min_h(px(16.0)))
+            .child(div().flex_1().min_h(px(12.0)))
             .child(footer)
             .into_any_element()
+    }
+
+    fn render_release_notes_preview(
+        &self,
+        lang: Lang,
+        upd: &UpdateState,
+        modal_h: f32,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cur_ver = updater::CURRENT_VERSION;
+        let newer = updater::releases_newer_than(&upd.releases, cur_ver);
+        let latest_ver = upd
+            .available_version()
+            .or(upd.latest_known_version.as_deref())
+            .or_else(|| upd.releases.first().map(|r| r.version.as_str()))
+            .unwrap_or(cur_ver);
+        let has_newer = !newer.is_empty();
+
+        let on_close = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.release_preview_open = false;
+            cx.notify();
+        });
+        let st_refresh = self.store.clone();
+        let on_mode_diff = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.release_diff_only = true;
+            cx.notify();
+        });
+        let on_mode_all = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.release_diff_only = false;
+            cx.notify();
+        });
+
+        let header = div()
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(16.0))
+            .pr(px(12.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .child(icon(IconKind::Sparkles, 16.0, pal.accent_fg))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text)
+                            .child(t(lang, "Nhật ký phiên bản (Release Notes)", "Release Notes")),
+                    )
+                    .child(pill_badge(
+                        if updater::is_newer_version(cur_ver, latest_ver) {
+                            format!("v{cur_ver} → v{latest_ver}")
+                        } else {
+                            format!("v{cur_ver}")
+                        },
+                        pal.accent_soft,
+                        pal.accent_fg,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("rn-refresh-btn")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                updater_actions::load_releases_history(st_refresh.clone(), true, cx);
+                            })
+                            .child(icon(IconKind::RotateCw, 12.0, pal.text2))
+                            .child(t(lang, "Làm mới", "Refresh")),
+                    )
+                    .child(
+                        div()
+                            .id("rn-close-btn")
+                            .size(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(on_close)
+                            .child(icon(IconKind::Close, 16.0, pal.muted)),
+                    ),
+            );
+
+        let mode_bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(9.0))
+            .border_b_1()
+            .border_color(pal.line_soft)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("rn-mode-diff")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(if self.release_diff_only {
+                                pal.accent_soft
+                            } else {
+                                pal.surface2
+                            })
+                            .border_1()
+                            .border_color(if self.release_diff_only {
+                                hexa(0x3f9bff, 0.35)
+                            } else {
+                                pal.border
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if self.release_diff_only {
+                                pal.accent_fg
+                            } else {
+                                pal.muted
+                            })
+                            .cursor_pointer()
+                            .on_click(on_mode_diff)
+                            .child(if has_newer {
+                                format!(
+                                    "{} (+{})",
+                                    t(lang, "Diff từ bản hiện tại", "Diff since current"),
+                                    newer.len()
+                                )
+                            } else {
+                                t(lang, "Diff từ bản hiện tại", "Diff since current").to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("rn-mode-all")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(if !self.release_diff_only {
+                                pal.accent_soft
+                            } else {
+                                pal.surface2
+                            })
+                            .border_1()
+                            .border_color(if !self.release_diff_only {
+                                hexa(0x3f9bff, 0.35)
+                            } else {
+                                pal.border
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if !self.release_diff_only {
+                                pal.accent_fg
+                            } else {
+                                pal.muted
+                            })
+                            .cursor_pointer()
+                            .on_click(on_mode_all)
+                            .child(format!(
+                                "{} ({})",
+                                t(lang, "Tất cả phiên bản", "All releases"),
+                                upd.releases.len()
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rn-open-gh")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.underline())
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                        open_external(updater::RELEASES_URL);
+                    })
+                    .child("GitHub Releases")
+                    .child(icon(IconKind::ExternalLink, 11.5, pal.accent_fg)),
+            );
+
+        let mut content = div().w_full().flex().flex_col().gap(px(12.0));
+
+        if upd.releases_loading && upd.releases.is_empty() {
+            content = content.child(
+                div()
+                    .w_full()
+                    .py(px(42.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Đang tải danh sách phiên bản từ GitHub Releases…",
+                        "Fetching releases from GitHub…",
+                    )),
+            );
+        } else if let Some(err) = upd.releases_error.as_deref() {
+            if upd.releases.is_empty() {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.08 }))
+                        .border_1()
+                        .border_color(hexa(0xf05d67, 0.35))
+                        .text_size(px(12.5))
+                        .text_color(pal.danger)
+                        .whitespace_normal()
+                        .child(err.to_string()),
+                );
+            }
+        } else {
+            let entries_to_show: Vec<&updater::ReleaseEntry> = if self.release_diff_only {
+                if !newer.is_empty() {
+                    newer
+                } else {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(hexa(0x22c55e, if pal.is_dark { 0.14 } else { 0.09 }))
+                            .border_1()
+                            .border_color(hexa(0x22c55e, 0.32))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.green)
+                            .child(format!(
+                                "✓ {} (v{cur_ver})",
+                                t(
+                                    lang,
+                                    "Bạn đang sử dụng phiên bản mới nhất",
+                                    "You are already on the latest release"
+                                )
+                            )),
+                    );
+                    upd.releases
+                        .iter()
+                        .find(|r| r.version == cur_ver)
+                        .or_else(|| upd.releases.first())
+                        .into_iter()
+                        .collect()
+                }
+            } else {
+                if upd.releases.len() > 1 {
+                    let mut chips = div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0));
+                    let all_sel = self.selected_release_tag.is_none();
+                    chips = chips.child(
+                        div()
+                            .id("rn-tag-all")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(if all_sel { pal.accent_soft } else { pal.surface2 })
+                            .border_1()
+                            .border_color(if all_sel {
+                                hexa(0x3f9bff, 0.35)
+                            } else {
+                                pal.border
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if all_sel { pal.accent_fg } else { pal.text2 })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.selected_release_tag = None;
+                                cx.notify();
+                            }))
+                            .child(t(lang, "Tất cả", "All")),
+                    );
+                    for r in &upd.releases {
+                        let tag_s = r.tag.clone();
+                        let sel = self.selected_release_tag.as_deref() == Some(r.tag.as_str());
+                        let is_cur = r.version == cur_ver;
+                        let tag_click = tag_s.clone();
+                        chips = chips.child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "rn-tag-{tag_s}"
+                                ))))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(7.0))
+                                .bg(if sel { pal.accent_soft } else { pal.surface2 })
+                                .border_1()
+                                .border_color(if sel {
+                                    hexa(0x3f9bff, 0.35)
+                                } else {
+                                    pal.border
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if sel { pal.accent_fg } else { pal.text2 })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_release_tag = Some(tag_click.clone());
+                                    cx.notify();
+                                }))
+                                .child(if is_cur {
+                                    format!("{} ({})", r.tag, t(lang, "đang dùng", "current"))
+                                } else {
+                                    r.tag.clone()
+                                }),
+                        );
+                    }
+                    content = content.child(chips);
+                }
+                if let Some(sel_tag) = self.selected_release_tag.as_deref() {
+                    upd.releases
+                        .iter()
+                        .filter(|r| r.tag == sel_tag)
+                        .collect()
+                } else {
+                    upd.releases.iter().collect()
+                }
+            };
+
+            for rel in entries_to_show {
+                let is_newer = updater::is_newer_version(cur_ver, &rel.version);
+                let is_current = rel.version == cur_ver;
+                let date_str = updater::format_release_date(&rel.published_at);
+                let rel_url = rel.html_url.clone();
+                let card_border = if is_newer {
+                    hexa(0x22c55e, 0.38)
+                } else if is_current {
+                    hexa(0x3f9bff, 0.35)
+                } else {
+                    pal.border
+                };
+
+                content = content.child(
+                    div()
+                        .w_full()
+                        .p(px(13.0))
+                        .rounded(px(11.0))
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(card_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(pal.text)
+                                                .child(rel.title.clone()),
+                                        )
+                                        .when(is_newer, |el| {
+                                            el.child(pill_badge(
+                                                format!("+ {}", t(lang, "Mới hơn", "Newer")),
+                                                hexa(
+                                                    0x22c55e,
+                                                    if pal.is_dark { 0.20 } else { 0.14 },
+                                                ),
+                                                pal.green,
+                                            ))
+                                        })
+                                        .when(is_current, |el| {
+                                            el.child(pill_badge(
+                                                t(lang, "Đang cài", "Installed"),
+                                                pal.accent_soft,
+                                                pal.accent_fg,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_shrink_0()
+                                        .when(!date_str.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(pal.muted)
+                                                    .child(date_str),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(SharedString::from(format!(
+                                                    "rn-ext-{}",
+                                                    rel.tag
+                                                ))))
+                                                .text_size(px(11.0))
+                                                .text_color(pal.accent_fg)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.underline())
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    open_external(&rel_url);
+                                                })
+                                                .child(icon(
+                                                    IconKind::ExternalLink,
+                                                    12.0,
+                                                    pal.accent_fg,
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(render_release_markdown(&rel.body, pal, lang)),
+                );
+            }
+        }
+
+        let card = div()
+            .w(px(620.0))
+            .h(px(modal_h))
+            .rounded(px(16.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(mode_bar)
+            .child(
+                div()
+                    .id("rn-body-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .child(content),
+            );
+
+        let view_close = cx.entity();
+        modal_backdrop(
+            "release-notes-preview-backdrop",
+            pal,
+            move |_, cx| {
+                view_close.update(cx, |this, cx| {
+                    this.release_preview_open = false;
+                    cx.notify();
+                });
+            },
+            card,
+        )
     }
 }
 
@@ -2710,6 +3678,9 @@ impl Render for SettingsModalView {
             self.was_open = true;
             if let Some(idx) = target_tab {
                 self.tab = SettingsTab::from_index(idx);
+            }
+            if self.tab == SettingsTab::System {
+                updater_actions::load_releases_history(self.store.clone(), false, cx);
             }
         }
         if self.last_lang != lang {
@@ -2912,19 +3883,26 @@ impl Render for SettingsModalView {
         }
 
         let body: AnyElement = match self.tab {
-            SettingsTab::General => self.render_general_tab(lang, &cfg, pal),
+            SettingsTab::General => self.render_general_tab(lang, &cfg, pal, cx),
             SettingsTab::Privacy => {
                 self.render_privacy_tab(lang, &cfg, hidden_pin_count, pal, cx)
             }
             SettingsTab::Sound => self.render_sound_tab(lang, &cfg, pal, cx),
             SettingsTab::QuickReply => self.render_quick_reply_tab(lang, &cfg, pal, cx),
-            SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal),
+            SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal, cx),
         };
 
+        let vp_h = f32::from(window.viewport_size().height);
+        let modal_h = (vp_h - 68.0).clamp(560.0, 760.0);
+
+        if self.release_preview_open {
+            return self.render_release_notes_preview(lang, &update_state, modal_h, pal, cx);
+        }
+
         let card = div()
-            .w(px(560.0))
-            .h(px(590.0))
-            .max_h(px(620.0))
+            .w(px(580.0))
+            .h(px(modal_h))
+            .max_h(px(780.0))
             .rounded(px(16.0))
             .bg(pal.glass)
             .border_1()

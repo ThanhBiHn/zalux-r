@@ -1518,13 +1518,14 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                 && m.mine
                                 && x.kind == m.kind
                                 && x.text == m.text
-                                && (x.ts - m.ts).abs() < 15_000)
+                                && (x.ts - m.ts).abs() < 120_000)
                     });
 
                     if let Some(idx) = dup_idx {
                         merge_duplicate_message(&mut s.messages[idx], m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
+                        s.bump_messages_rev();
                     } else if s.has_newer {
                         // Đang xem cửa sổ lịch sử cũ (sau khi nhảy tìm kiếm):
                         // không trộn tin live mới vào cửa sổ cũ; nếu là tin của mình thì kéo về mới nhất,
@@ -1539,6 +1540,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                             s.messages.push(m);
                             dedupe_messages(&mut s.messages);
                             s.messages.sort_by_key(|x| x.ts);
+                            s.bump_messages_rev();
                             s.at_bottom = true;
                             s.unread_below = 0;
                             s.scroll_seq = s.scroll_seq.saturating_add(1);
@@ -1552,6 +1554,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         s.messages.push(m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
+                        s.bump_messages_rev();
                         let trimmed = if stick {
                             trim_messages_vec_to_window(&mut s.messages)
                         } else {
@@ -1732,6 +1735,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     );
                 }
                 if hit {
+                    s.bump_messages_rev();
                     api::update_thread_msg_cache(&tid, &s.messages);
                     cx.notify();
                 }

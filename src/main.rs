@@ -30,6 +30,9 @@ use gpui::{
 };
 use gpui_component::Root;
 
+#[cfg(target_os = "macos")]
+gpui::actions!(zalux, [AppQuit, OpenSettings, CloseActiveWindow]);
+
 fn detect_display_hz(cx: &App) -> u32 {
     cx.primary_display()
         .and_then(|d| d.refresh_interval())
@@ -337,6 +340,12 @@ fn main() {
     // Đánh dấu mốc boot cho startup grace gate của tray/SNI menu echo.
     system::note_boot();
 
+    // Chống mở trùng nhiều instance (Linux / Windows / macOS):
+    // nếu đã có Zalux đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
+    let Some(_instance_guard) = system::single_instance::acquire_or_activate() else {
+        return;
+    };
+
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.
     let _tokio_guard = app::tokio_rt().enter();
@@ -355,6 +364,13 @@ fn main() {
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
 
+        // Nạp sẵn bộ font OFL (Inter + Be Vietnam Pro) cho tuỳ chọn đổi font tức thì trong Cài đặt.
+        if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
+            tracing::warn!("[ui-font] không thể nạp font bổ sung: {err:?}");
+        } else {
+            tracing::info!("[ui-font] đã nạp bộ font OFL (Inter + Be Vietnam Pro, 8 faces)");
+        }
+
         // Nạp bộ font màu `sbix` "Zalo Emoji" tổng hợp trực tiếp từ sprite Zalo để mọi ô nhập
         // (`composer` gõ `:D`, `:)`, `:))`…) và text thuần hiển thị 100% đúng bộ emoji Zalo.
         if let Some(font_bytes) = system::zalo_emoji_font::ensure_zalo_emoji_font_bytes() {
@@ -364,6 +380,10 @@ fn main() {
             {
                 tracing::warn!("[emoji-font] không thể nạp font Zalo Emoji (sbix): {err:?}");
             } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = system::zalo_emoji_font::register_macos_process_font();
+                }
                 tracing::info!("[emoji-font] đã nạp bộ font Zalo Emoji (sbix) thành công");
             }
         }
@@ -377,8 +397,68 @@ fn main() {
         });
 
         let store = cx.new(|_| app::AppStore::new());
-        let initial_theme = store.read(cx).shell_settings.theme.clone();
+        let (initial_theme, initial_font) = {
+            let s = store.read(cx);
+            (
+                s.shell_settings.theme.clone(),
+                s.shell_settings.font_family.clone(),
+            )
+        };
+        ui::theme::set_ui_font_pref(&initial_font);
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
+
+        // Thanh menu bản địa & phím tắt tiêu chuẩn trên macOS (`Cmd+Q`, `Cmd+,`, `Cmd+W`).
+        #[cfg(target_os = "macos")]
+        {
+            use gpui::{KeyBinding, Menu, MenuItem, OsAction};
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", AppQuit, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("cmd-w", CloseActiveWindow, None),
+            ]);
+            cx.set_menus(vec![
+                Menu::new("Zalux").items([
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Zalux", AppQuit),
+                ]),
+                Menu::new("Edit").items([
+                    MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),
+                    MenuItem::os_action("Redo", gpui_component::input::Redo, OsAction::Redo),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Cut", gpui_component::input::Cut, OsAction::Cut),
+                    MenuItem::os_action("Copy", gpui_component::input::Copy, OsAction::Copy),
+                    MenuItem::os_action("Paste", gpui_component::input::Paste, OsAction::Paste),
+                    MenuItem::os_action(
+                        "Select All",
+                        gpui_component::input::SelectAll,
+                        OsAction::SelectAll,
+                    ),
+                ]),
+                Menu::new("Window").items([MenuItem::action("Close Window", CloseActiveWindow)]),
+            ]);
+            let store_quit = store.clone();
+            cx.on_action(move |_: &AppQuit, cx| {
+                store_quit.update(cx, |_, cx| {
+                    cx.emit(app::AppEvent::QuitApp);
+                });
+            });
+            let store_settings = store.clone();
+            cx.on_action(move |_: &OpenSettings, cx| {
+                store_settings.update(cx, |s, cx| {
+                    if s.logged_in {
+                        s.settings_open = true;
+                        s.sticker_open = false;
+                        cx.notify();
+                    }
+                });
+            });
+            cx.on_action(move |_: &CloseActiveWindow, cx| {
+                if let Some(win) = cx.active_window() {
+                    let _ = win.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        }
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));

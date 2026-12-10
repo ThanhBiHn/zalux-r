@@ -436,7 +436,110 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// AppUserModelID cố định của Zalux trên Windows (dùng chung cho HKCU registry,
+/// shortcut Start Menu Inno Setup và Windows Toast notifications).
+#[cfg(target_os = "windows")]
+pub const WINDOWS_AUMID: &str = "me.zalux.desktop";
+
+/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.zalux.desktop`)
+/// với `DisplayName = "Zalux"` + `IconUri` trỏ tới `zalux.png` và gọi
+/// `SetCurrentProcessExplicitAppUserModelID`. Không cần quyền quản trị, hoạt động cho cả
+/// bản cài đặt Setup lẫn bản Portable `.zip`.
+#[cfg(target_os = "windows")]
+pub fn ensure_windows_aumid_registered() {
+    use std::ptr;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let data_dir = super::window_state::shell_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let icon_path = data_dir.join("zalux.png");
+    if !icon_path.is_file() {
+        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/zalux.png"));
+    }
+
+    let subkey = to_wide(&format!(
+        "Software\\Classes\\AppUserModelId\\{WINDOWS_AUMID}"
+    ));
+    let mut hkey: HKEY = ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_WRITE,
+            ptr::null(),
+            &mut hkey,
+            ptr::null_mut(),
+        )
+    };
+    if rc == 0 && !hkey.is_null() {
+        let set_sz = |name: &str, val: &str| {
+            let wn = to_wide(name);
+            let wv = to_wide(val);
+            unsafe {
+                let _ = RegSetValueExW(
+                    hkey,
+                    wn.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wv.as_ptr() as *const u8,
+                    (wv.len() * std::mem::size_of::<u16>()) as u32,
+                );
+            }
+        };
+        set_sz("DisplayName", "Zalux");
+        if let Some(icon_str) = icon_path.to_str() {
+            set_sz("IconUri", icon_str);
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    let aumid_w = to_wide(WINDOWS_AUMID);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(aumid_w.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_windows_aumid_registered() {}
+
+#[cfg(target_os = "windows")]
+fn show(req: &NotificationRequest) {
+    use notify_rust::{Notification, NotificationResponse};
+    use tracing::debug;
+
+    let mut n = Notification::new();
+    n.app_id(WINDOWS_AUMID)
+        .appname("Zalux")
+        .summary(&req.title)
+        .body(&req.body);
+
+    let thread_id = req.thread_id.clone();
+    match n.show() {
+        Ok(handle) => {
+            let _ = handle.wait_for_response(move |resp: &NotificationResponse| match resp {
+                NotificationResponse::Default | NotificationResponse::Action(_) => {
+                    super::tray::request_open_thread(thread_id.clone());
+                }
+                _ => {}
+            });
+        }
+        Err(e) => debug!("[shell] Windows toast lỗi ({e:?}) — bỏ qua"),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
         .appname("Zalux")
@@ -545,11 +648,30 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Mở cửa sổ cuộc gọi nổi để nghe máy hoặc từ chối.",
                 "Open the floating call window to answer or decline.",
             );
-            let _ = notify_rust::Notification::new()
-                .appname("Zalux")
+            let mut n = notify_rust::Notification::new();
+            #[cfg(target_os = "windows")]
+            n.app_id(WINDOWS_AUMID);
+            n.appname("Zalux")
                 .summary(&title)
-                .body(body)
-                .show();
+                .body(body);
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(handle) = n.show() {
+                    let _ = handle.wait_for_response(|resp: &notify_rust::NotificationResponse| {
+                        if matches!(
+                            resp,
+                            notify_rust::NotificationResponse::Default
+                                | notify_rust::NotificationResponse::Action(_)
+                        ) {
+                            super::tray::request_show_main();
+                        }
+                    });
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = n.show();
+            }
         });
     }
 }
