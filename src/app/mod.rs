@@ -199,6 +199,69 @@ pub fn copy_image_to_clipboard(
     false
 }
 
+/// Ảnh dán từ clipboard cũ hơn ngưỡng này bị dọn khi dán ảnh mới.
+const PASTE_FILE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Thư mục chứa ảnh dán tạm: `<data_dir>/paste` (nằm trong thư mục dữ liệu 0700
+/// của app) thay vì temp dir dùng chung — trên Linux `/tmp` cho mọi user đọc được.
+fn paste_dir() -> Option<std::path::PathBuf> {
+    let dir = crate::api::paste_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Some(dir)
+}
+
+/// Ghi ảnh dán ra file mới (tạo độc quyền, quyền 0600 trên Unix) và dọn ảnh dán cũ.
+fn write_paste_file(png: &[u8]) -> Option<std::path::PathBuf> {
+    use std::io::Write as _;
+    let dir = paste_dir()?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let stale = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > PASTE_FILE_TTL);
+            if stale {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let ts = crate::system::unix_ms();
+    for n in 0..16u32 {
+        let name = if n == 0 {
+            format!("zalux-paste-{ts}.png")
+        } else {
+            format!("zalux-paste-{ts}-{n}.png")
+        };
+        let path = dir.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                if f.write_all(png).is_ok() {
+                    return Some(path);
+                }
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Đọc ảnh hoặc danh sách file từ clipboard (hỗ trợ Wayland `wl-paste` / `arboard`).
 pub fn read_clipboard_media() -> Option<Vec<String>> {
     // 1. Thử đọc ảnh qua arboard trước (đa nền tảng).
@@ -207,10 +270,11 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
             if let Some(rgba) =
                 image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
             {
-                let ts = crate::system::unix_ms();
-                let path = std::env::temp_dir().join(format!("zalux-paste-{ts}.png"));
-                if rgba.save(&path).is_ok() {
-                    return Some(vec![path.to_string_lossy().into_owned()]);
+                let mut png = std::io::Cursor::new(Vec::new());
+                if rgba.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                    if let Some(path) = write_paste_file(png.get_ref()) {
+                        return Some(vec![path.to_string_lossy().into_owned()]);
+                    }
                 }
             }
         }
@@ -239,9 +303,7 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
                             Command::new("wl-paste").args(["--type", "image/png"]).output()
                         {
                             if !img_out.stdout.is_empty() {
-                                let ts = crate::system::unix_ms();
-                                let path = std::env::temp_dir().join(format!("zalux-paste-{ts}.png"));
-                                if std::fs::write(&path, &img_out.stdout).is_ok() {
+                                if let Some(path) = write_paste_file(&img_out.stdout) {
                                     return Some(vec![path.to_string_lossy().into_owned()]);
                                 }
                             }

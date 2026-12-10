@@ -351,7 +351,7 @@ pub fn set_dir_mode_0700(path: &Path) {
 /// Siết quyền thư mục dữ liệu gốc, thư mục con, tệp log và xoá tệp cookie dạng rõ từ bản cũ nếu còn trên đĩa.
 pub fn harden_data_dir(data_dir: &Path) {
     set_dir_mode_0700(data_dir);
-    for sub in ["accounts", "thumbs", "rich-cache", "downloads"] {
+    for sub in ["accounts", "thumbs", "rich-cache", "downloads", "paste"] {
         set_dir_mode_0700(&data_dir.join(sub));
     }
     for fname in [
