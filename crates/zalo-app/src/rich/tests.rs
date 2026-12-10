@@ -1311,3 +1311,59 @@ fn rich_from_content_strips_literal_null_and_rescues_wrapped_oa_array() {
     assert_eq!(r2.banner, "https://cdn.zadn.vn/viettel-banner.jpg");
     assert!(r2.cards.iter().any(|c| c.title == "Nạp ngay trên Zalo" && c.description.is_empty()));
 }
+
+#[test]
+fn parse_html_comment_bi_bo_qua_ke_ca_khi_chua_dau_lon_hon() {
+    let nodes = parse_html("<p>a<!-- x > y -->b</p>");
+    let HN::El(p) = &nodes[0] else {
+        panic!("phải là element <p>");
+    };
+    let text: String = p
+        .kids
+        .iter()
+        .filter_map(|k| match k {
+            HN::Text(t) => Some(t.as_str()),
+            HN::El(_) => None,
+        })
+        .collect();
+    assert_eq!(text, "ab");
+}
+
+#[test]
+fn parse_html_khong_panic_voi_bang_dau_cham_than_ky_tu_nhieu_byte() {
+    // `<!` theo sau ký tự UTF-8 2 byte: bản cũ cắt chuỗi giữa ký tự và panic.
+    let _ = parse_html("<!é>");
+    let _ = parse_html("x<!ệ");
+}
+
+#[test]
+fn parse_html_gioi_han_do_sau_long_the() {
+    let n = 20_000;
+    let src = format!("{}x{}", "<div>".repeat(n), "</div>".repeat(n));
+    let nodes = parse_html(&src);
+    fn depth(nodes: &[HN]) -> usize {
+        nodes
+            .iter()
+            .map(|n| match n {
+                HN::El(e) => 1 + depth(&e.kids),
+                HN::Text(_) => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    assert!(depth(&nodes) <= MAX_HTML_DEPTH + 1);
+}
+
+#[test]
+fn giai_nen_vuot_gioi_han_bi_tu_choi() {
+    use std::io::Write as _;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&vec![b'a'; (MAX_DECOMPRESSED_BYTES + 1) as usize]).unwrap();
+    let bomb = enc.finish().unwrap();
+    assert!(bomb.len() < 64 * 1024, "payload nén phải nhỏ");
+    assert!(decode_zinstant_bytes(&bomb).is_err());
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(b"<div>ok</div>").unwrap();
+    assert_eq!(decode_zinstant_bytes(&enc.finish().unwrap()).unwrap(), "<div>ok</div>");
+}
