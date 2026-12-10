@@ -341,6 +341,7 @@ pub struct InfoPanelView {
     todo_input: Entity<InputState>,
     archive_search_input: Entity<InputState>,
     archive_tab: Option<usize>,
+    archive_photo_limit: usize,
     collapsed: HashSet<&'static str>,
     editing_name: bool,
     auto_del_ttl: i64,
@@ -385,6 +386,7 @@ impl InfoPanelView {
             if this.last_tid != cur_tid {
                 this.last_tid = cur_tid;
                 this.archive_tab = None;
+                this.archive_photo_limit = 120;
                 this.editing_name = false;
                 this.auto_del_open = false;
                 this.group_link.clear();
@@ -465,6 +467,7 @@ impl InfoPanelView {
             todo_input,
             archive_search_input,
             archive_tab: None,
+            archive_photo_limit: 120,
             collapsed,
             editing_name: false,
             auto_del_ttl: 0,
@@ -695,7 +698,7 @@ impl InfoPanelView {
                     .child(render_async_img(
                         &self.store,
                         &preview,
-                        240,
+                        160,
                         0,
                         86.0,
                         86.0,
@@ -1237,7 +1240,44 @@ impl InfoPanelView {
                             .child(t(lang, "Chưa có ảnh/video", "No photos/videos yet")),
                     );
                 } else {
-                    body = body.child(self.render_photo_grid_3col(&media.photos, 120, pal, cx));
+                    let vis_limit = self.archive_photo_limit.max(120);
+                    body = body.child(self.render_photo_grid_3col(&media.photos, vis_limit, pal, cx));
+                    if media.photos.len() > vis_limit {
+                        let remaining = media.photos.len() - vis_limit;
+                        let view_more = cx.entity().clone();
+                        let lbl = if lang.is_en() {
+                            format!("Load more (+120) · {remaining} left")
+                        } else {
+                            format!("Xem thêm (+120) · Còn {remaining} mục")
+                        };
+                        body = body.child(
+                            div()
+                                .id("info-arch-load-more-photos")
+                                .w_full()
+                                .mt(px(4.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    view_more.update(cx, |this, cx| {
+                                        this.archive_photo_limit =
+                                            this.archive_photo_limit.saturating_add(120);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lbl),
+                        );
+                    }
                 }
             }
             1 => {

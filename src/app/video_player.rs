@@ -87,6 +87,27 @@ impl Default for SharedState {
     }
 }
 
+/// Trần độ phân giải giải mã cho video Lightbox (~720p cho cả ngang 16:9 lẫn dọc 9:16,
+/// mỗi khung ≤ ~3.5 MB BGRA thay vì 8–12 MB với video dọc 1080p/4K).
+const VIDEO_MAX_SIDE: u32 = 1280;
+const VIDEO_MAX_PIXELS: u64 = 1280 * 720;
+
+fn replace_frame(slot: &mut Option<Arc<RenderImage>>, next: Option<Arc<RenderImage>>) {
+    if let Some(old) = std::mem::replace(slot, next) {
+        crate::app::media_cache::queue_drop_image(old);
+    }
+}
+
+/// Trạng thái gọn nhẹ cho vòng tick Lightbox (không clone `RenderImage` hay `String`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoTickState {
+    pub frame_seq: u64,
+    pub playing: bool,
+    pub loading: bool,
+    pub ended: bool,
+    pub has_error: bool,
+}
+
 /// Bộ điều khiển phát video trực tiếp (1 phiên phát hoạt động tại một thời điểm).
 pub struct VideoPlayer {
     gen: Arc<AtomicU64>,
@@ -141,6 +162,23 @@ impl VideoPlayer {
         }
     }
 
+    pub fn tick_state(&self) -> VideoTickState {
+        let playing = self.playing.load(Ordering::Relaxed);
+        match self.shared.lock() {
+            Ok(s) => VideoTickState {
+                frame_seq: s.frame_seq,
+                playing,
+                loading: s.loading,
+                ended: s.ended,
+                has_error: s.error.is_some(),
+            },
+            Err(_) => VideoTickState {
+                playing,
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn set_loading(&mut self, loading: bool) {
         if let Ok(mut s) = self.shared.lock() {
             s.loading = loading;
@@ -159,23 +197,30 @@ impl VideoPlayer {
         }
     }
 
-    /// Dừng hẳn phiên phát hiện tại và huỷ tiến trình giải mã nền.
+    /// Dừng hẳn phiên phát hiện tại, giải phóng GPU texture khung hình cũ và huỷ tiến trình giải mã nền.
     pub fn stop(&mut self) {
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.playing.store(false, Ordering::SeqCst);
         self.current_path = None;
         self.current_probe = None;
         if let Ok(mut s) = self.shared.lock() {
+            replace_frame(&mut s.frame, None);
             *s = SharedState::default();
         }
     }
 
-    /// Mở file video cục bộ và bắt đầu phát trực tiếp từ mốc `start_sec`.
-    pub fn open_file(&mut self, path: PathBuf, start_sec: f64) {
-        let probe = probe_video(&path);
+    /// Mở file video cục bộ với thông số đã `probe_video` sẵn trên luồng nền (không chặn UI).
+    pub fn open_file_probed(&mut self, path: PathBuf, probe: VideoProbe, start_sec: f64) {
         self.current_path = Some(path.clone());
         self.current_probe = Some(probe.clone());
         self.start_pipeline(path, probe, start_sec.max(0.0));
+    }
+
+    /// Mở file video cục bộ và bắt đầu phát trực tiếp từ mốc `start_sec`.
+    #[allow(dead_code)]
+    pub fn open_file(&mut self, path: PathBuf, start_sec: f64) {
+        let probe = probe_video(&path);
+        self.open_file_probed(path, probe, start_sec);
     }
 
     pub fn toggle_play(&mut self) {
@@ -214,8 +259,8 @@ impl VideoPlayer {
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.playing.store(true, Ordering::SeqCst);
 
-        // Tính kích thước giải mã chẵn, tối đa rộng 1280px để vừa sắc nét vừa nhẹ CPU/GPU.
-        let (dec_w, dec_h) = scaled_even_dims(probe.width, probe.height, 1280);
+        // Tính kích thước giải mã chẵn, giới hạn cả 2 chiều lẫn tổng điểm ảnh (≤ ~720p) để vừa sắc nét vừa nhẹ CPU/GPU.
+        let (dec_w, dec_h) = scaled_even_dims(probe.width, probe.height, VIDEO_MAX_SIDE);
         let dec_fps = probe.fps.clamp(12.0, 30.0);
 
         if let Ok(mut s) = self.shared.lock() {
@@ -319,12 +364,25 @@ fn configure_hidden_command(cmd: &mut Command) {
     let _ = cmd;
 }
 
-pub fn scaled_even_dims(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
+pub fn scaled_even_dims(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
     let w = src_w.max(16);
     let h = src_h.max(16);
-    let (tw, th) = if w > max_w {
-        let ratio = max_w as f64 / w as f64;
-        (max_w, ((h as f64 * ratio).round() as u32).max(16))
+    let max_s = max_side.max(16);
+    let mut scale = 1.0_f64;
+    let longest = w.max(h);
+    if longest > max_s {
+        scale = scale.min(max_s as f64 / longest as f64);
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    let max_pixels = VIDEO_MAX_PIXELS.min((max_s as u64).saturating_mul(max_s as u64));
+    if pixels > max_pixels {
+        scale = scale.min((max_pixels as f64 / pixels as f64).sqrt());
+    }
+    let (tw, th) = if scale < 0.999 {
+        (
+            ((w as f64 * scale).round() as u32).max(16),
+            ((h as f64 * scale).round() as u32).max(16),
+        )
     } else {
         (w, h)
     };
@@ -435,28 +493,25 @@ pub fn probe_video(path: &Path) -> VideoProbe {
     probe
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_video_decode_loop(
-    path: PathBuf,
+fn spawn_ffmpeg_video(
+    path: &Path,
     width: u32,
     height: u32,
     fps: f64,
     start_sec: f64,
-    duration: f64,
-    my_gen: u64,
-    gen_ref: Arc<AtomicU64>,
-    playing_ref: Arc<AtomicBool>,
-    shared_ref: Arc<Mutex<SharedState>>,
-) {
+) -> std::io::Result<std::process::Child> {
     let mut cmd = Command::new(resolve_media_bin("ffmpeg"));
     configure_hidden_command(&mut cmd);
-    cmd.args(["-v", "error", "-nostdin"]);
+    // Xuất BGRA qua pipe CPU không dùng `-hwaccel auto` vì đọc ngược frame từ VRAM qua PCIe
+    // chậm hơn và tốn độ trễ khởi tạo GPU mỗi lần mở/tua video; giới hạn 2 luồng đủ giải mã
+    // 1080p→720p nhanh gấp ~10× thời gian thực (~8–10% của 1 nhân CPU).
+    cmd.args(["-v", "error", "-nostdin", "-threads", "2", "-filter_threads", "2"]);
     if start_sec > 0.05 {
         cmd.args(["-ss", &format!("{start_sec:.3}")]);
     }
     let vf = format!("scale={width}:{height}:flags=fast_bilinear,fps={fps:.3}");
     cmd.arg("-i")
-        .arg(&path)
+        .arg(path)
         .args([
             "-an",
             "-sn",
@@ -472,8 +527,26 @@ fn run_video_decode_loop(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    cmd.spawn()
+}
 
-    let mut child = match cmd.spawn() {
+#[allow(clippy::too_many_arguments)]
+fn run_video_decode_loop(
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    fps: f64,
+    start_sec: f64,
+    duration: f64,
+    my_gen: u64,
+    gen_ref: Arc<AtomicU64>,
+    playing_ref: Arc<AtomicBool>,
+    shared_ref: Arc<Mutex<SharedState>>,
+) {
+    if gen_ref.load(Ordering::SeqCst) != my_gen {
+        return;
+    }
+    let mut child = match spawn_ffmpeg_video(&path, width, height, fps, start_sec) {
         Ok(c) => c,
         Err(e) => {
             if gen_ref.load(Ordering::SeqCst) == my_gen {
@@ -497,7 +570,9 @@ fn run_video_decode_loop(
 
     let frame_bytes = (width as usize) * (height as usize) * 4;
     let frame_period = Duration::from_secs_f64(1.0 / fps.max(1.0));
+    let mut scratch = vec![0u8; frame_bytes];
     let mut frame_idx: u64 = 0;
+    let mut skipped_streak: u32 = 0;
     let mut playback_origin = Instant::now();
     let mut paused_accum = Duration::ZERO;
 
@@ -510,7 +585,7 @@ fn run_video_decode_loop(
         if !playing_ref.load(Ordering::SeqCst) {
             let pause_start = Instant::now();
             while !playing_ref.load(Ordering::SeqCst) && gen_ref.load(Ordering::SeqCst) == my_gen {
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(24));
             }
             paused_accum += pause_start.elapsed();
             if gen_ref.load(Ordering::SeqCst) != my_gen {
@@ -518,8 +593,7 @@ fn run_video_decode_loop(
             }
         }
 
-        let mut buf = vec![0u8; frame_bytes];
-        if stdout.read_exact(&mut buf).is_err() {
+        if stdout.read_exact(&mut scratch).is_err() {
             // Hết video (EOF)
             if gen_ref.load(Ordering::SeqCst) == my_gen {
                 playing_ref.store(false, Ordering::SeqCst);
@@ -534,6 +608,7 @@ fn run_video_decode_loop(
             break;
         }
 
+        let mut skip_upload = false;
         if frame_idx == 0 {
             playback_origin = Instant::now();
             paused_accum = Duration::ZERO;
@@ -547,6 +622,12 @@ fn run_video_decode_loop(
                     std::thread::sleep(step);
                     rem = rem.saturating_sub(step);
                 }
+            } else if elapsed.saturating_sub(target) > frame_period.mul_f64(1.5)
+                && skipped_streak < 3
+            {
+                // Trễ nhịp khi máy đang bận: bỏ qua upload texture thừa để bắt kịp âm thanh & hạ tải GPU.
+                skip_upload = true;
+                skipped_streak += 1;
             }
         }
 
@@ -554,20 +635,23 @@ fn run_video_decode_loop(
             break;
         }
 
-        if let Some(rgba) = RgbaImage::from_raw(width, height, buf) {
-            let mut frames = SmallVec::<[Frame; 1]>::new();
-            frames.push(Frame::new(rgba));
-            let render_img = Arc::new(RenderImage::new(frames));
-            let pos = start_sec + (frame_idx as f64 / fps.max(1.0));
-            if let Ok(mut s) = shared_ref.lock() {
-                s.frame = Some(render_img);
-                s.frame_seq = s.frame_seq.wrapping_add(1);
-                s.position = if duration > 0.0 {
-                    pos.min(duration)
-                } else {
-                    pos
-                };
-                s.loading = false;
+        if !skip_upload {
+            skipped_streak = 0;
+            if let Some(rgba) = RgbaImage::from_raw(width, height, scratch.clone()) {
+                let mut frames = SmallVec::<[Frame; 1]>::new();
+                frames.push(Frame::new(rgba));
+                let render_img = Arc::new(RenderImage::new(frames));
+                let pos = start_sec + (frame_idx as f64 / fps.max(1.0));
+                if let Ok(mut s) = shared_ref.lock() {
+                    replace_frame(&mut s.frame, Some(render_img));
+                    s.frame_seq = s.frame_seq.wrapping_add(1);
+                    s.position = if duration > 0.0 {
+                        pos.min(duration)
+                    } else {
+                        pos
+                    };
+                    s.loading = false;
+                }
             }
         }
 
@@ -643,7 +727,7 @@ fn run_audio_decode_loop(
 
     let mut cmd = Command::new(resolve_media_bin("ffmpeg"));
     configure_hidden_command(&mut cmd);
-    cmd.args(["-v", "error", "-nostdin"]);
+    cmd.args(["-v", "error", "-nostdin", "-threads", "1"]);
     if start_sec > 0.05 {
         cmd.args(["-ss", &format!("{start_sec:.3}")]);
     }
@@ -725,4 +809,47 @@ pub fn fmt_video_time(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{m}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_even_dims_caps_landscape_portrait_and_4k_pixels() {
+        // 1080p ngang -> 1280x720
+        assert_eq!(scaled_even_dims(1920, 1080, VIDEO_MAX_SIDE), (1280, 720));
+        // 1080p dọc 9:16 -> 720x1280 (không giữ nguyên 1080x1920 = 8.3 MB/frame)
+        assert_eq!(scaled_even_dims(1080, 1920, VIDEO_MAX_SIDE), (720, 1280));
+        // 4K dọc 2160x3840 -> 720x1280 (giảm >3x so với 1280x2276)
+        assert_eq!(scaled_even_dims(2160, 3840, VIDEO_MAX_SIDE), (720, 1280));
+        // Vuông 1080x1080 -> 960x960
+        assert_eq!(scaled_even_dims(1080, 1080, VIDEO_MAX_SIDE), (960, 960));
+        // Video nhỏ giữ nguyên, không upscale
+        assert_eq!(scaled_even_dims(640, 360, VIDEO_MAX_SIDE), (640, 360));
+
+        for (w, h) in [(3840, 2160), (2160, 3840), (1440, 2560), (1080, 1920)] {
+            let (ew, eh) = scaled_even_dims(w, h, VIDEO_MAX_SIDE);
+            assert_eq!(ew % 2, 0);
+            assert_eq!(eh % 2, 0);
+            assert!(ew <= VIDEO_MAX_SIDE && eh <= VIDEO_MAX_SIDE);
+            assert!((ew as u64) * (eh as u64) <= VIDEO_MAX_PIXELS + 4096);
+        }
+    }
+
+    #[test]
+    fn replace_frame_queues_old_texture_for_gpu_drop() {
+        let make_frame = || {
+            let rgba = RgbaImage::from_raw(16, 16, vec![0u8; 16 * 16 * 4]).unwrap();
+            let mut frames = SmallVec::<[Frame; 1]>::new();
+            frames.push(Frame::new(rgba));
+            Arc::new(RenderImage::new(frames))
+        };
+        let before = crate::app::media_cache::pending_drop_count();
+        let mut slot = Some(make_frame());
+        replace_frame(&mut slot, Some(make_frame()));
+        replace_frame(&mut slot, None);
+        let after = crate::app::media_cache::pending_drop_count();
+        assert!(after >= before + 2);
+    }
 }

@@ -19,8 +19,8 @@ use smallvec::SmallVec;
 
 use crate::api;
 
-const MAX_AVATAR_ENTRIES: usize = 640;
-const MAX_AVATAR_BYTES: usize = 40 * 1024 * 1024; // 40 MB (~640 avatar/thumb ≤160px nóng 0ms, tránh thrash danh bạ lớn)
+const MAX_AVATAR_ENTRIES: usize = 1024;
+const MAX_AVATAR_BYTES: usize = 64 * 1024 * 1024; // 64 MB (~1024 avatar/thumb ≤160px nóng 0ms, tránh thrash/flicker khi mở nhiều nhóm lớn)
 const MAX_MEDIA_ENTRIES: usize = 128;
 const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
 const MAX_LIGHTBOX_ENTRIES: usize = 3;
@@ -221,6 +221,8 @@ static CACHE: OnceLock<Mutex<CacheInner>> = OnceLock::new();
 static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
+static DROPPED_BYTES_SINCE_PURGE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 fn next_tick() -> u64 {
@@ -241,8 +243,23 @@ fn enqueue_drops(imgs: Vec<Arc<RenderImage>>) {
     }
 }
 
-/// Giải phóng toàn bộ GPU Texture Atlas (`cx.drop_image`) cho các ảnh đã bị đuổi khỏi LRU / đóng Lightbox.
-pub fn flush_dropped_images(cx: &mut gpui::App) -> usize {
+/// Đưa một `RenderImage` ngoài cache (ví dụ khung hình video cũ) vào hàng đợi giải phóng GPU Texture Atlas.
+pub fn queue_drop_image(img: Arc<RenderImage>) {
+    let q = PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = q.lock() {
+        g.push(img);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pending_drop_count() -> usize {
+    PENDING_DROPS
+        .get()
+        .and_then(|q| q.lock().ok().map(|g| g.len()))
+        .unwrap_or(0)
+}
+
+fn flush_dropped_images_inner(window: Option<&mut gpui::Window>, cx: &mut gpui::App) -> usize {
     let Some(q) = PENDING_DROPS.get() else {
         return 0;
     };
@@ -251,10 +268,20 @@ pub fn flush_dropped_images(cx: &mut gpui::App) -> usize {
         _ => return 0,
     };
     let n = batch.len();
+    let mut dropped_bytes = 0usize;
+    let mut win_opt = window;
     for img in batch {
-        cx.drop_image(img, None);
+        dropped_bytes = dropped_bytes.saturating_add(render_image_bytes(&img));
+        if let Some(w) = win_opt.as_deref_mut() {
+            cx.drop_image(img, Some(w));
+        } else {
+            cx.drop_image(img, None);
+        }
     }
-    if n >= 4 {
+    let total_dropped = DROPPED_BYTES_SINCE_PURGE
+        .fetch_add(dropped_bytes, Ordering::Relaxed)
+        .saturating_add(dropped_bytes);
+    if n >= 4 || total_dropped >= 32 * 1024 * 1024 {
         static LAST_PURGE: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
         let lp = LAST_PURGE.get_or_init(|| {
             Mutex::new(
@@ -264,14 +291,26 @@ pub fn flush_dropped_images(cx: &mut gpui::App) -> usize {
             )
         });
         if let Ok(mut g) = lp.lock() {
-            if g.elapsed().as_secs() >= 10 {
+            if g.elapsed().as_secs() >= 6 {
                 *g = std::time::Instant::now();
+                DROPPED_BYTES_SINCE_PURGE.store(0, Ordering::Relaxed);
                 drop(g);
                 purge_allocator_memory();
             }
         }
     }
     n
+}
+
+/// Giải phóng toàn bộ GPU Texture Atlas (`cx.drop_image`) cho các ảnh/khung hình đã bị đuổi khỏi LRU,
+/// thay frame video hoặc đóng Lightbox.
+pub fn flush_dropped_images(cx: &mut gpui::App) -> usize {
+    flush_dropped_images_inner(None, cx)
+}
+
+/// Biến thể gọi ngay trong `Render::render` để giải phóng tức thì trên cửa sổ đang vẽ.
+pub fn flush_dropped_images_in_window(window: &mut gpui::Window, cx: &mut gpui::App) -> usize {
+    flush_dropped_images_inner(Some(window), cx)
 }
 
 /// Yêu cầu bộ cấp phát `mimalloc` (Rust) & `glibc` (SQLite/Mesa) trả ngay các trang RAM rảnh về OS.
@@ -430,15 +469,18 @@ pub fn decode_bytes_to_render_image_sized(
                     return Some(Arc::new(RenderImage::new(frames)));
                 }
             } else {
+                // Giới hạn kích thước mỗi khung GIF động để 1 ảnh GIF 36 frame không phình >40–100 MB VRAM.
+                let gif_max_dim = if target_w > 0 { target_w.min(640) } else { 720 };
                 let raw_frames: Vec<Frame> = dec.into_frames().flatten().take(36).collect();
                 let mut frames = SmallVec::<[Frame; 1]>::new();
                 for f in raw_frames {
                     let delay = f.delay();
                     let mut rgba = f.into_buffer();
-                    if target_w > 0 && rgba.width() > target_w {
-                        let nw = target_w;
-                        let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
-                            .max(1) as u32;
+                    let max_side = rgba.width().max(rgba.height());
+                    if max_side > gif_max_dim {
+                        let scale = gif_max_dim as f64 / max_side as f64;
+                        let nw = ((rgba.width() as f64) * scale).round().max(1.0) as u32;
+                        let nh = ((rgba.height() as f64) * scale).round().max(1.0) as u32;
                         rgba = image::imageops::resize(
                             &rgba,
                             nw,
@@ -479,15 +521,20 @@ pub fn decode_bytes_to_render_image_sized(
         } else {
             dyn_img
         }
-    } else if iw > target_w {
-        let filter = if target_w <= 256 {
-            image::imageops::FilterType::Triangle
-        } else {
-            image::imageops::FilterType::CatmullRom
-        };
-        dyn_img.resize(target_w, u32::MAX, filter)
     } else {
-        dyn_img
+        // Preview chat / thumbnail: giới hạn cả chiều ngang lẫn chiều cao (tránh ảnh chụp màn hình
+        // siêu dài vd 800x12000 vượt giới hạn texture GPU 4096px hoặc chiếm 30+ MB RAM cho 1 preview).
+        let max_h = (target_w.saturating_mul(3)).clamp(target_w, MAX_ORIG_GPU_DIM);
+        if iw > target_w || ih > max_h {
+            let filter = if target_w <= 256 {
+                image::imageops::FilterType::Triangle
+            } else {
+                image::imageops::FilterType::CatmullRom
+            };
+            dyn_img.resize(target_w, max_h, filter)
+        } else {
+            dyn_img
+        }
     };
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -1182,4 +1229,38 @@ fn make_key(src: &str, width: u32, rotate_deg: u32) -> String {
         format!("{bucket}:{src}")
     };
     format!("{}:{norm}", rotate_deg % 360)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_sized_caps_very_tall_screenshot_height() {
+        // Ảnh dọc siêu dài (400x6000) khi preview ở width=960 phải bị giới hạn chiều cao ≤ 2880px
+        // thay vì giữ nguyên 6000px vượt giới hạn GPU texture 4096px.
+        let img = RgbaImage::from_pixel(400, 6000, image::Rgba([20, 40, 60, 255]));
+        let mut png = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            let enc = image::codecs::png::PngEncoder::new_with_quality(
+                &mut png,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::NoFilter,
+            );
+            enc.write_image(&img, 400, 6000, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        let rendered = decode_bytes_to_render_image_sized(&png, 960, 0).expect("decode tall png");
+        let sz = rendered.size(0);
+        assert!(sz.width.0 as u32 <= 960);
+        assert!(sz.height.0 as u32 <= 2880);
+    }
+
+    #[test]
+    fn info_archive_thumb_width_160_routes_to_avatar_pool() {
+        assert!(matches!(pool_for_width(160), Pool::Avatar));
+        assert!(matches!(pool_for_width(0), Pool::LightboxHd));
+        assert!(matches!(pool_for_width(480), Pool::Media));
+    }
 }

@@ -27,10 +27,10 @@ use gpui_component::tooltip::Tooltip;
 
 use crate::api;
 use crate::app::{
-    AppEvent, AppStore, LightboxState, SideCtxMenu, SideCtxTarget, SideMediaKind, chat_actions,
-    media_cache, spawn_bg,
+    AppEvent, AppStore, SideCtxMenu, SideCtxTarget, SideMediaKind, chat_actions, media_cache,
+    spawn_bg,
 };
-use crate::app::video_player::{VideoPlayer, fmt_video_time};
+use crate::app::video_player::{VideoPlayer, VideoTickState, fmt_video_time, probe_video};
 use crate::i18n::t;
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
@@ -190,13 +190,28 @@ impl LightboxView {
                     .unwrap_or_else(|e| Err(e.to_string()))
                     .map(PathBuf::from)
             };
+            // Dò thông số video (`ffprobe`) trên luồng nền thay vì chặn luồng UI GPUI.
+            let probed_res = match local_res {
+                Ok(path) => {
+                    let path_probe = path.clone();
+                    let probe = spawn_bg(async move {
+                        tokio::task::spawn_blocking(move || probe_video(&path_probe))
+                            .await
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    Ok((path, probe))
+                }
+                Err(err) => Err(err),
+            };
             let _ = this.update(cx, |view, cx| {
                 if view.video_url != url_check {
                     return;
                 }
-                match local_res {
-                    Ok(path) => {
-                        view.video_player.open_file(path, 0.0);
+                match probed_res {
+                    Ok((path, probe)) => {
+                        view.video_player.open_file_probed(path, probe, 0.0);
                         view.ensure_video_tick(cx);
                     }
                     Err(err) => {
@@ -215,27 +230,32 @@ impl LightboxView {
         }
         self.video_tick_running = true;
         cx.spawn(async move |this, cx| {
-            let mut last_seq = 0u64;
+            let mut last_state = VideoTickState::default();
+            let mut sleep_ms = 30u64;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(24))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
-                let keep_going = this
+                let next_step = this
                     .update(cx, |view, cx| {
                         if view.video_url.is_empty() {
                             view.video_tick_running = false;
-                            return false;
+                            return None;
                         }
-                        let snap = view.video_player.snapshot();
-                        if snap.frame_seq != last_seq || snap.playing || snap.loading {
-                            last_seq = snap.frame_seq;
+                        let st = view.video_player.tick_state();
+                        if st != last_state {
+                            last_state = st;
                             cx.notify();
                         }
-                        true
+                        // Khi tạm dừng hoặc đã kết thúc, hạ tần suất kiểm tra xuống ~6Hz (~0% CPU).
+                        let next_ms = if st.playing || st.loading { 30 } else { 150 };
+                        Some(next_ms)
                     })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+                    .ok()
+                    .flatten();
+                match next_step {
+                    Some(ms) => sleep_ms = ms,
+                    None => break,
                 }
             }
         })
@@ -323,41 +343,50 @@ impl LightboxView {
         chat_actions::media_rot_store(self.store.clone(), &url, next_rot, cx);
     }
 
-    fn prefetch_neighbors(&self, state: &LightboxState, cx: &mut App) {
-        let len = state.items.len();
-        let cur_i = state.index;
-        let media_rot = self.store.read(cx).media_rot.clone();
+    fn prefetch_neighbors(&self, cx: &mut App) {
+        let mut jobs: Vec<(String, u32, u32)> = Vec::with_capacity(4);
+        {
+            let s = self.store.read(cx);
+            let Some(state) = s.lightbox.as_ref() else {
+                return;
+            };
+            let len = state.items.len();
+            let cur_i = state.index;
 
-        // Nạp trước tối đa 1 ảnh kế tiếp ở độ phân giải gốc (`width = 0`) trùng đúng khoá `#orig`
-        // với stage chính để lật trang hiển thị sắc nét tức thì.
-        if let Some(next_it) = state.items.get(cur_i.saturating_add(1)) {
-            if !next_it.video && !next_it.url.is_empty() {
-                let rot = m::rot_get(&media_rot, &next_it.url);
-                let _ = request_lb_image(&self.store, &next_it.url, 0, rot, cx);
-            } else if next_it.video && !next_it.thumb.is_empty() {
-                let _ = request_lb_image(&self.store, &next_it.thumb, 640, 0, cx);
-            }
-        }
-        let (ws, we) = filmstrip_window(len, cur_i, FILMSTRIP_WINDOW);
-        for extra_i in [we, we.saturating_add(1), ws.saturating_sub(1)] {
-            if extra_i < len && (extra_i < ws || extra_i >= we) {
-                let it = &state.items[extra_i];
-                let tsrc = if !it.thumb.is_empty() {
-                    &it.thumb
-                } else if !it.video {
-                    &it.url
-                } else {
-                    ""
-                };
-                if !tsrc.is_empty() {
-                    let rot = if it.video {
-                        0
-                    } else {
-                        m::rot_get(&media_rot, &it.url)
-                    };
-                    let _ = request_lb_image(&self.store, tsrc, 160, rot, cx);
+            // Nạp trước tối đa 1 ảnh kế tiếp ở độ phân giải gốc (`width = 0`) trùng đúng khoá `#orig`
+            // với stage chính để lật trang hiển thị sắc nét tức thì.
+            if let Some(next_it) = state.items.get(cur_i.saturating_add(1)) {
+                if !next_it.video && !next_it.url.is_empty() {
+                    let rot = m::rot_get(&s.media_rot, &next_it.url);
+                    jobs.push((next_it.url.clone(), 0, rot));
+                } else if next_it.video && !next_it.thumb.is_empty() {
+                    jobs.push((next_it.thumb.clone(), 640, 0));
                 }
             }
+            let (ws, we) = filmstrip_window(len, cur_i, FILMSTRIP_WINDOW);
+            for extra_i in [we, we.saturating_add(1), ws.saturating_sub(1)] {
+                if extra_i < len && (extra_i < ws || extra_i >= we) {
+                    let it = &state.items[extra_i];
+                    let tsrc = if !it.thumb.is_empty() {
+                        &it.thumb
+                    } else if !it.video {
+                        &it.url
+                    } else {
+                        ""
+                    };
+                    if !tsrc.is_empty() {
+                        let rot = if it.video {
+                            0
+                        } else {
+                            m::rot_get(&s.media_rot, &it.url)
+                        };
+                        jobs.push((tsrc.to_string(), 160, rot));
+                    }
+                }
+            }
+        }
+        for (src, w, rot) in jobs {
+            let _ = request_lb_image(&self.store, &src, w, rot, cx);
         }
     }
 
@@ -500,21 +529,32 @@ fn lb_tool_btn(
 
 impl Render for LightboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, pal, state_opt, media_rot) = {
+        // Giải phóng ngay GPU Texture Atlas của khung hình video cũ / ảnh HD đã bị đuổi ở MỖI nhịp render
+        // để giữ mức VRAM & RAM ổn định ở ~1–2 khung hình (< 10 MB) bất kể xem bao nhiêu video.
+        let _ = media_cache::flush_dropped_images_in_window(window, cx);
+
+        // Chỉ trích đúng mục hiện hành và lát cắt filmstrip (~15 mục), KHÔNG clone toàn bộ danh sách
+        // 1.000–3.000 LightboxItem hay HashMap media_rot ở mỗi khung hình video 30fps!
+        let (lang, pal, meta_opt) = {
             let s = self.store.read(cx);
-            (
-                s.lang(),
-                palette(&s.shell_settings.theme),
-                s.lightbox.clone(),
-                s.media_rot.clone(),
-            )
+            let meta = s.lightbox.as_ref().map(|lb| {
+                let total = lb.items.len();
+                let index = lb.index;
+                let cur = lb.current().cloned();
+                let rot = cur
+                    .as_ref()
+                    .filter(|it| !it.video)
+                    .map(|it| m::rot_get(&s.media_rot, &it.url))
+                    .unwrap_or(0);
+                (total, index, cur, rot)
+            });
+            (s.lang(), palette(&s.shell_settings.theme), meta)
         };
 
-        let Some(state) = state_opt else {
+        let Some((total, index, item_opt, rot)) = meta_opt else {
             return div().into_any_element();
         };
-        let total = state.items.len();
-        let Some(item) = state.current().cloned() else {
+        let Some(item) = item_opt else {
             self.close(cx);
             return div().into_any_element();
         };
@@ -526,7 +566,7 @@ impl Render for LightboxView {
         }
 
         // Reset zoom/pan khi chuyển sang ảnh/video khác + tự phát video trực tiếp + prefetch lân cận.
-        let slide_key = format!("{}:{}:{}", state.index, item.video, item.url);
+        let slide_key = format!("{}:{}:{}", index, item.video, item.url);
         if self.last_slide_key != slide_key {
             self.last_slide_key = slide_key;
             self.zoom = 1.0;
@@ -538,19 +578,14 @@ impl Render for LightboxView {
             } else {
                 self.stop_video();
             }
-            self.prefetch_neighbors(&state, cx);
+            let _ = media_cache::flush_dropped_images_in_window(window, cx);
+            self.prefetch_neighbors(cx);
         }
 
-        let index = state.index;
         let multi = total > 1;
         let url = item.url.clone();
         let thumb = item.thumb.clone();
         let is_video = item.video;
-        let rot = if is_video {
-            0
-        } else {
-            m::rot_get(&media_rot, &url)
-        };
         let zoom_val = self.zoom;
         let zoom_pct = (zoom_val * 100.0).round() as i32;
         let pan_x = self.pan_x;
@@ -670,7 +705,7 @@ impl Render for LightboxView {
         let kind_hint = if is_video { "video" } else { "image" };
         tools = tools.child(lb_tool_btn(
             "lb-save-cloud",
-            t(lang, "Lưu vào Cloud của tôi", "Save to My Cloud"),
+            t(lang, "Lưu vào My Documents", "Save to My Documents"),
             IconKind::Cloud,
             None,
             move |_, cx| {
@@ -1530,7 +1565,9 @@ impl Render for LightboxView {
         }
 
         // --- Thanh cảm xúc dùng chung (pill tổng số + nút thả nhanh + mở popup chung đồng bộ realtime) ---
-        let matched_msg: Option<(usize, api::Message)> = {
+        let matched_msg: Option<(usize, api::Message)> = if vid_fs {
+            None
+        } else {
             let s = self.store.read(cx);
             let mut found = None;
             if !item.msg_id.is_empty() || !item.cli_id.is_empty() {
@@ -1735,23 +1772,38 @@ impl Render for LightboxView {
                 );
             }
 
-            for i in win_start..win_end {
-                let it = &state.items[i];
+            let filmstrip_entries: Vec<(usize, bool, String, u32)> = {
+                let s = self.store.read(cx);
+                if let Some(lb) = s.lightbox.as_ref() {
+                    let end = win_end.min(lb.items.len());
+                    let start = win_start.min(end);
+                    (start..end)
+                        .map(|i| {
+                            let it = &lb.items[i];
+                            let thumb_rot = if it.video {
+                                0
+                            } else {
+                                m::rot_get(&s.media_rot, &it.url)
+                            };
+                            let thumb_src = if !it.thumb.is_empty() {
+                                it.thumb.clone()
+                            } else if !it.video {
+                                it.url.clone()
+                            } else {
+                                String::new()
+                            };
+                            (i, it.video, thumb_src, thumb_rot)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+
+            for (i, is_vid_item, thumb_src, thumb_rot) in filmstrip_entries {
                 let active = i == index;
-                let thumb_rot = if it.video {
-                    0
-                } else {
-                    m::rot_get(&media_rot, &it.url)
-                };
-                let thumb_src = if !it.thumb.is_empty() {
-                    it.thumb.as_str()
-                } else if !it.video {
-                    it.url.as_str()
-                } else {
-                    ""
-                };
                 let thumb_img = if !thumb_src.is_empty() {
-                    request_lb_image(&self.store, thumb_src, 160, thumb_rot, cx)
+                    request_lb_image(&self.store, &thumb_src, 160, thumb_rot, cx)
                 } else {
                     None
                 };
@@ -1790,7 +1842,7 @@ impl Render for LightboxView {
                     );
                 } else {
                     cell = cell.child(icon(
-                        if it.video {
+                        if is_vid_item {
                             IconKind::Play
                         } else {
                             IconKind::Image
@@ -1800,7 +1852,7 @@ impl Render for LightboxView {
                     ));
                 }
 
-                if it.video {
+                if is_vid_item {
                     cell = cell.child(
                         div()
                             .absolute()
