@@ -667,11 +667,26 @@ impl AppCore {
                 "sync.log.1",
                 "ws.log",
                 "call.log",
+                "call.log.1",
+                "group.log",
                 "ui.log",
+                "app.log.old",
                 "zalux-packs.json",
             ] {
                 let _ = std::fs::remove_file(acct_dir.join(name));
                 let _ = std::fs::remove_file(self.data_dir.join(name));
+            }
+            // `app.log` đang được stderr của tiến trình ghi vào → cắt rỗng thay vì xoá
+            // (xoá trên Unix chỉ unlink, log mới mất; trên Windows xoá thất bại).
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.data_dir.join("app.log"))
+            {
+                let _ = f.set_len(0);
+            }
+            // Bộ đệm dùng chung suy ra từ nội dung tin nhắn: template rich message và ảnh dán tạm.
+            for sub in ["rich-cache", "paste"] {
+                let _ = std::fs::remove_dir_all(self.data_dir.join(sub));
             }
         }
         match std::fs::remove_file(session_path(&self.data_dir)) {
