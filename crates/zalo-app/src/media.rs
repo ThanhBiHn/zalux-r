@@ -296,8 +296,10 @@ impl AppCore {
         if !resp.status().is_success() {
             return Err(format!("tải ảnh: HTTP {}", resp.status()));
         }
-        let raw = resp.bytes().await.map_err(|e| e.to_string())?;
-        if raw.is_empty() || raw.len() > MAX_BYTES {
+        let raw = read_body_capped(resp, MAX_BYTES)
+            .await
+            .map_err(|e| format!("tải ảnh: {e}"))?;
+        if raw.is_empty() {
             return Err("ảnh rỗng hoặc quá lớn".into());
         }
 
@@ -372,10 +374,9 @@ impl AppCore {
         if !resp.status().is_success() {
             return Err(format!("tải ảnh: HTTP {}", resp.status()));
         }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_BYTES {
-            return Err("ảnh quá lớn".into());
-        }
+        let bytes = read_body_capped(resp, MAX_BYTES)
+            .await
+            .map_err(|e| format!("tải ảnh: {e}"))?;
 
         let tmp = dir.join(format!("{key}-{w}-{}.src", nonce()));
         std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
@@ -445,9 +446,11 @@ impl AppCore {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.is_empty() || bytes.len() > MAX_BYTES {
-            return Err("sprite rỗng/quá lớn".into());
+        let bytes = read_body_capped(resp, MAX_BYTES)
+            .await
+            .map_err(|e| format!("sprite: {e}"))?;
+        if bytes.is_empty() {
+            return Err("sprite rỗng".into());
         }
         let ext = if ctype.contains("webp")
             || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
@@ -1883,8 +1886,11 @@ fn decode_any_image(path: &std::path::Path) -> Result<image::DynamicImage, Strin
         use std::os::windows::process::CommandExt as _;
         ff_cmd.creation_flags(0x0800_0000);
     }
+    // `-protocol_whitelist file`: chỉ cho ffmpeg đọc file cục bộ — byte ảnh do người
+    // gửi kiểm soát (vd playlist HLS / `concat:`) không thể khiến ffmpeg tự mở
+    // kết nối mạng.
     if let Ok(out) = ff_cmd
-        .args(["-y", "-v", "error", "-i"])
+        .args(["-y", "-v", "error", "-protocol_whitelist", "file", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
         .output()
@@ -2005,6 +2011,22 @@ pub fn sanitize_download_name(name: &str, url_path: &str) -> String {
     const MAX: usize = 120;
     let cut: String = base.chars().take(MAX).collect();
     cut.trim_matches('.').to_string()
+}
+
+/// Đọc body HTTP theo từng chunk, dừng và báo lỗi ngay khi vượt `limit` byte
+/// (không đệm toàn bộ body vào RAM như `Response::bytes()`).
+pub(crate) async fn read_body_capped(mut res: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if res.content_length().is_some_and(|n| n > limit as u64) {
+        return Err("body vượt giới hạn".into());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + chunk.len() > limit {
+            return Err("body vượt giới hạn".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Tạo thư mục tạm mới với tên ngẫu nhiên (CSPRNG) bằng `create_dir` — lỗi nếu
