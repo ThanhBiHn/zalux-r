@@ -2085,25 +2085,20 @@ impl Db {
         .unwrap_or_default()
     }
 
-    /// Cập nhật watermark đồng bộ cho 1 hội thoại (giữ min nhỏ nhất, max lớn nhất, chỉ nâng `full_synced`).
-    pub fn upsert_sync_watermark(
-        &self,
-        partition_key: &str,
-        thread_id: &str,
-        min_ts: i64,
-        max_ts: i64,
-        mark_full: bool,
-    ) {
-        let key = partition_key.trim();
-        if key.is_empty() {
+    /// Cập nhật watermark đồng bộ cho nhiều hội thoại trong 1 transaction duy nhất
+    /// (tránh 28+ commit autocommit rời rạc khi chốt chunk đồng bộ).
+    pub fn upsert_sync_watermarks_batch(&self, items: &[(String, String, i64, i64, bool)]) {
+        if items.is_empty() {
             return;
         }
-        let Ok(conn) = self.lock() else {
+        let Ok(mut conn) = self.lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
             return;
         };
         let now = now_seconds();
-        let full_i: i64 = if mark_full { 1 } else { 0 };
-        let _ = conn.execute(
+        if let Ok(mut stmt) = tx.prepare_cached(
             "INSERT INTO sync_watermarks (partition_key, thread_id, synced_min_ts, synced_max_ts, full_synced, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(partition_key) DO UPDATE SET
@@ -2118,8 +2113,46 @@ impl Db {
                     ELSE sync_watermarks.synced_max_ts END,
                 full_synced = CASE WHEN excluded.full_synced = 1 THEN 1 ELSE sync_watermarks.full_synced END,
                 updated_at = excluded.updated_at",
-            rusqlite::params![key, thread_id.trim(), min_ts.max(0), max_ts.max(0), full_i, now],
-        );
+        ) {
+            for (partition_key, thread_id, min_ts, max_ts, mark_full) in items {
+                let key = partition_key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let full_i: i64 = if *mark_full { 1 } else { 0 };
+                let _ = stmt.execute(rusqlite::params![
+                    key,
+                    thread_id.trim(),
+                    (*min_ts).max(0),
+                    (*max_ts).max(0),
+                    full_i,
+                    now,
+                ]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    /// Cập nhật watermark đồng bộ cho 1 hội thoại (giữ min nhỏ nhất, max lớn nhất, chỉ nâng `full_synced`).
+    pub fn upsert_sync_watermark(
+        &self,
+        partition_key: &str,
+        thread_id: &str,
+        min_ts: i64,
+        max_ts: i64,
+        mark_full: bool,
+    ) {
+        let key = partition_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.upsert_sync_watermarks_batch(&[(
+            key.to_string(),
+            thread_id.trim().to_string(),
+            min_ts,
+            max_ts,
+            mark_full,
+        )]);
     }
 
     /// Xoá toàn bộ watermark để chạy đồng bộ lại từ đầu (full resync).
@@ -3507,6 +3540,33 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 rusqlite::params![uid, name],
             );
         }
+    }
+
+    /// Ghi lô hàng trăm `(uid, name)` trong đúng 1 transaction SQLite (dùng cho phase `conversation` sync).
+    pub fn remember_users_batch(&self, pairs: &[(String, String)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let Ok(mut conn) = self.lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return;
+        };
+        if let Ok(mut stmt) = tx.prepare_cached(
+            "INSERT INTO user_names (uid, name) VALUES (?1, ?2)
+             ON CONFLICT(uid) DO UPDATE SET name = excluded.name",
+        ) {
+            for (uid, name) in pairs {
+                let u = uid.trim();
+                let n = name.trim();
+                if u.is_empty() || n.is_empty() {
+                    continue;
+                }
+                let _ = stmt.execute(rusqlite::params![u, n]);
+            }
+        }
+        let _ = tx.commit();
     }
 
     /// Toàn bộ uid → tên đã biết (dùng cho `history.reaction_users`).
@@ -10988,5 +11048,28 @@ mod tests {
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0]["reactions"]["/-heart"].as_array().unwrap().len(), 2);
         assert_eq!(hist[0]["reactions"]["/-strong"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn batched_sync_watermarks_and_remember_users_persist_in_single_tx() {
+        let dir = TempDir::new("sync_batch_helpers");
+        let db = Db::open(&dir.0).expect("open");
+        db.remember_users_batch(&[
+            ("u1".into(), "An".into()),
+            ("u2".into(), "Bình".into()),
+            ("".into(), "Skip".into()),
+        ]);
+        let names = db.user_names();
+        assert_eq!(names.get("u1").map(String::as_str), Some("An"));
+        assert_eq!(names.get("u2").map(String::as_str), Some("Bình"));
+
+        db.upsert_sync_watermarks_batch(&[
+            ("oneone/A".into(), "u1".into(), 100, 500, false),
+            ("group/B".into(), "g1".into(), 200, 900, true),
+        ]);
+        db.upsert_sync_watermarks_batch(&[("oneone/A".into(), "".into(), 50, 600, true)]);
+        let wms = db.get_sync_watermarks();
+        assert_eq!(wms.get("oneone/A"), Some(&(50, 600, true)));
+        assert_eq!(wms.get("group/B"), Some(&(200, 900, true)));
     }
 }

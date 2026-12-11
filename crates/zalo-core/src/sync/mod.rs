@@ -286,14 +286,20 @@ pub fn parse_upload_batch(data: &Value) -> UploadBatch {
     }
 }
 
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429
+}
+
 /// Tải blob đồng bộ. URL đã có `key/exp/sig` nên không cần cookie.
-/// Dùng chung 1 `reqwest::Client` keep-alive để tái sử dụng kết nối TLS giữa các batch.
+/// Dùng chung 1 `reqwest::Client` keep-alive để tái sử dụng kết nối TLS giữa các batch,
+/// tự thử lại tối đa 2 lần khi gặp lỗi mạng thoáng qua / 5xx / 429.
 pub async fn download(url: &str) -> Result<Vec<u8>> {
     static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
                 .timeout(std::time::Duration::from_secs(120))
                 .pool_max_idle_per_host(8)
                 .build()
@@ -301,34 +307,69 @@ pub async fn download(url: &str) -> Result<Vec<u8>> {
         })
         .as_ref()
         .map_err(|e| ZaloApiError::Message(format!("sync http client: {e}")))?;
-    let mut res = client.get(url).send().await?;
-    let status = res.status();
-    if !status.is_success() {
-        return Err(ZaloApiError::Message(format!("sync download HTTP {status}")));
-    }
-    if let Some(len) = res.content_length() {
-        if len > MAX_SYNC_DOWNLOAD_BYTES as u64 {
-            return Err(ZaloApiError::Message(format!(
-                "sync download vượt quá giới hạn {} bytes (content-length={len})",
-                MAX_SYNC_DOWNLOAD_BYTES
-            )));
+
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err: Option<ZaloApiError> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            let backoff_ms = if attempt == 1 { 400 } else { 1200 };
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         }
-    }
-    let init_cap = res
-        .content_length()
-        .map(|l| (l as usize).min(MAX_SYNC_DOWNLOAD_BYTES))
-        .unwrap_or(0);
-    let mut buf = Vec::with_capacity(init_cap);
-    while let Some(chunk) = res.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > MAX_SYNC_DOWNLOAD_BYTES {
-            return Err(ZaloApiError::Message(format!(
-                "sync download vượt quá giới hạn {} bytes",
-                MAX_SYNC_DOWNLOAD_BYTES
-            )));
+        let mut res = match client.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
+        let status = res.status();
+        if !status.is_success() {
+            let err = ZaloApiError::Message(format!("sync download HTTP {status}"));
+            if is_retryable_http_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
         }
-        buf.extend_from_slice(&chunk);
+        if let Some(len) = res.content_length() {
+            if len > MAX_SYNC_DOWNLOAD_BYTES as u64 {
+                return Err(ZaloApiError::Message(format!(
+                    "sync download vượt quá giới hạn {} bytes (content-length={len})",
+                    MAX_SYNC_DOWNLOAD_BYTES
+                )));
+            }
+        }
+        let init_cap = res
+            .content_length()
+            .map(|l| (l as usize).min(MAX_SYNC_DOWNLOAD_BYTES))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(init_cap);
+        let mut chunk_err: Option<ZaloApiError> = None;
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_SYNC_DOWNLOAD_BYTES {
+                        return Err(ZaloApiError::Message(format!(
+                            "sync download vượt quá giới hạn {} bytes",
+                            MAX_SYNC_DOWNLOAD_BYTES
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    chunk_err = Some(e.into());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = chunk_err {
+            last_err = Some(err);
+            continue;
+        }
+        return Ok(buf);
     }
-    Ok(buf)
+    Err(last_err.unwrap_or_else(|| ZaloApiError::Message("sync download failed".into())))
 }
 
 #[cfg(test)]
@@ -350,6 +391,16 @@ mod tests {
         let plain = request_body("sid3", b"ek", b"ik", "host", "conversation", 0, &q, 0, "r3");
         assert_eq!(plain["data"]["syncType"], 0);
         assert_eq!(plain["data"]["tempKey"], "");
+    }
+
+    #[test]
+    fn retryable_http_status_covers_transient_only() {
+        assert!(is_retryable_http_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_http_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_http_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]

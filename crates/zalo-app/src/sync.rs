@@ -1395,6 +1395,70 @@ fn already_seen_for(st: &Inner, sid: &str, idx: i64) -> bool {
     }
 }
 
+/// Số batch tối đa được tải trước (prefetch HTTP song song) trong lúc worker đang giải mã/ghi SQLite.
+const MAX_PREFETCH_DOWNLOADS: usize = 3;
+
+type DownloadTask = tokio::task::JoinHandle<Result<Vec<u8>, String>>;
+
+struct QueuedBatch {
+    batch: core_sync::UploadBatch,
+    dl: Option<DownloadTask>,
+}
+
+impl Drop for QueuedBatch {
+    fn drop(&mut self) {
+        if let Some(h) = self.dl.take() {
+            h.abort();
+        }
+    }
+}
+
+fn spawn_prefetch_download(batch: &core_sync::UploadBatch) -> Option<DownloadTask> {
+    if batch.err != 0 || batch.msg_url.is_empty() {
+        return None;
+    }
+    let url = batch.msg_url.clone();
+    Some(tokio::spawn(async move {
+        core_sync::download(&url).await.map_err(|e| e.to_string())
+    }))
+}
+
+fn enqueue_prefetched_burst(
+    core: &Arc<AppCore>,
+    mgr: &Arc<SyncManager>,
+    rx: &mut mpsc::UnboundedReceiver<core_sync::UploadBatch>,
+    prefetched: &mut VecDeque<QueuedBatch>,
+) -> bool {
+    while prefetched.len() < MAX_PREFETCH_DOWNLOADS {
+        match rx.try_recv() {
+            Ok(batch) => {
+                let (valid, seen) = mgr
+                    .lock()
+                    .map(|s| (is_active_sync_id(&s, &batch.sync_id), already_seen_for(&s, &batch.sync_id, batch.idx)))
+                    .unwrap_or((false, false));
+                if !valid {
+                    finish_queued_batch(mgr, &batch.sync_id);
+                    slog(core, format!("SKIP stale batch sync_id={}", batch.sync_id));
+                    continue;
+                }
+                if seen {
+                    finish_queued_batch(mgr, &batch.sync_id);
+                    slog(
+                        core,
+                        format!("SKIP duplicate batch sid={} idx={}", batch.sync_id, batch.idx),
+                    );
+                    continue;
+                }
+                let dl = spawn_prefetch_download(&batch);
+                prefetched.push_back(QueuedBatch { batch, dl });
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => return false,
+        }
+    }
+    true
+}
+
 async fn worker(
     core: Arc<AppCore>,
     mgr: Arc<SyncManager>,
@@ -1402,46 +1466,107 @@ async fn worker(
 ) {
     // Server có thể gửi batch tin nhắn (type 1) TRƯỚC batch metadata (type 2) trên từng syncId;
     // giữ lại theo từng syncId rồi giải mã ngay khi syncId đó có session record.
-    let mut deferred: Vec<(core_sync::UploadBatch, Instant)> = Vec::new();
+    // Trong khi worker giải mã + ghi SQLite cho batch hiện tại, tới `MAX_PREFETCH_DOWNLOADS` batch
+    // kế tiếp đã được tải song song từ CDN để loại bỏ thời gian chờ mạng tuần tự.
+    let mut prefetched: VecDeque<QueuedBatch> = VecDeque::new();
+    let mut deferred: Vec<(QueuedBatch, Instant)> = Vec::new();
+    let mut channel_open = true;
     loop {
-        let ready_idx = mgr
-            .lock()
-            .ok()
-            .and_then(|st| {
-                deferred.retain(|(b, _)| is_active_sync_id(&st, &b.sync_id));
-                deferred
-                    .iter()
-                    .position(|(b, _)| has_record_for(&st, &b.sync_id))
-            });
+        if channel_open {
+            channel_open = enqueue_prefetched_burst(&core, &mgr, &mut rx, &mut prefetched);
+        }
+
+        let ready_idx = mgr.lock().ok().and_then(|st| {
+            deferred.retain(|(q, _)| is_active_sync_id(&st, &q.batch.sync_id));
+            deferred
+                .iter()
+                .position(|(q, _)| has_record_for(&st, &q.batch.sync_id))
+        });
         if let Some(pos) = ready_idx {
-            let batch = deferred.remove(pos).0;
-            slog(&core, format!("RETRY deferred batch sid={} idx={}", batch.sync_id, batch.idx));
-            if let Err(e) = process_batch(&core, &mgr, batch.clone()).await {
+            let mut q = deferred.remove(pos).0;
+            slog(
+                &core,
+                format!("RETRY deferred batch sid={} idx={}", q.batch.sync_id, q.batch.idx),
+            );
+            if let Err(e) = process_batch(&core, &mgr, q.batch.clone(), q.dl.take()).await {
                 if try_retry_sync_type_zero(&core, &format!("deferred_batch_err: {e}")) {
                     continue;
                 }
                 fail(&core, &e);
                 return;
             }
-            mark_batch(&core, &mgr, &batch);
-            if let Err(e) = maybe_finish_round(&core, &mgr, &batch.sync_id).await {
+            mark_batch(&core, &mgr, &q.batch);
+            if let Err(e) = maybe_finish_round(&core, &mgr, &q.batch.sync_id).await {
                 fail(&core, &e);
                 return;
             }
             continue;
         }
+
+        if let Some(mut q) = prefetched.pop_front() {
+            if channel_open {
+                channel_open = enqueue_prefetched_burst(&core, &mgr, &mut rx, &mut prefetched);
+            }
+            let (valid, seen, have_record) = mgr
+                .lock()
+                .map(|s| {
+                    (
+                        is_active_sync_id(&s, &q.batch.sync_id),
+                        already_seen_for(&s, &q.batch.sync_id, q.batch.idx),
+                        has_record_for(&s, &q.batch.sync_id),
+                    )
+                })
+                .unwrap_or((false, false, false));
+            if !valid {
+                finish_queued_batch(&mgr, &q.batch.sync_id);
+                slog(&core, format!("SKIP stale batch sync_id={}", q.batch.sync_id));
+                continue;
+            }
+            if seen {
+                finish_queued_batch(&mgr, &q.batch.sync_id);
+                slog(
+                    &core,
+                    format!("SKIP duplicate batch sid={} idx={}", q.batch.sync_id, q.batch.idx),
+                );
+                continue;
+            }
+            let need_record = q.batch.batch_type == core_sync::BATCH_MESSAGE && !have_record;
+            if need_record {
+                slog(
+                    &core,
+                    format!(
+                        "DEFER message batch sid={} idx={} (chưa có metadata)",
+                        q.batch.sync_id, q.batch.idx
+                    ),
+                );
+                deferred.push((q, Instant::now()));
+                continue;
+            }
+            if let Err(e) = process_batch(&core, &mgr, q.batch.clone(), q.dl.take()).await {
+                if try_retry_sync_type_zero(&core, &format!("batch_err: {e}")) {
+                    continue;
+                }
+                fail(&core, &e);
+                return;
+            }
+            mark_batch(&core, &mgr, &q.batch);
+            if let Err(e) = maybe_finish_round(&core, &mgr, &q.batch.sync_id).await {
+                fail(&core, &e);
+                return;
+            }
+            continue;
+        }
+
+        if !channel_open {
+            return;
+        }
+
         match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
             Ok(Some(batch)) => {
-                let (valid, seen, have_record) = mgr
+                let (valid, seen) = mgr
                     .lock()
-                    .map(|s| {
-                        (
-                            is_active_sync_id(&s, &batch.sync_id),
-                            already_seen_for(&s, &batch.sync_id, batch.idx),
-                            has_record_for(&s, &batch.sync_id),
-                        )
-                    })
-                    .unwrap_or((false, false, false));
+                    .map(|s| (is_active_sync_id(&s, &batch.sync_id), already_seen_for(&s, &batch.sync_id, batch.idx)))
+                    .unwrap_or((false, false));
                 if !valid {
                     finish_queued_batch(&mgr, &batch.sync_id);
                     slog(&core, format!("SKIP stale batch sync_id={}", batch.sync_id));
@@ -1455,30 +1580,9 @@ async fn worker(
                     );
                     continue;
                 }
-                let need_record = batch.batch_type == core_sync::BATCH_MESSAGE && !have_record;
-                if need_record {
-                    slog(
-                        &core,
-                        format!(
-                            "DEFER message batch sid={} idx={} (chưa có metadata)",
-                            batch.sync_id, batch.idx
-                        ),
-                    );
-                    deferred.push((batch, Instant::now()));
-                } else {
-                    if let Err(e) = process_batch(&core, &mgr, batch.clone()).await {
-                        if try_retry_sync_type_zero(&core, &format!("batch_err: {e}")) {
-                            continue;
-                        }
-                        fail(&core, &e);
-                        return;
-                    }
-                    mark_batch(&core, &mgr, &batch);
-                    if let Err(e) = maybe_finish_round(&core, &mgr, &batch.sync_id).await {
-                        fail(&core, &e);
-                        return;
-                    }
-                }
+                let dl = spawn_prefetch_download(&batch);
+                prefetched.push_back(QueuedBatch { batch, dl });
+                continue;
             }
             Ok(None) => return,
             Err(_) => {}
@@ -1700,10 +1804,28 @@ fn record_decode_failed_batch(mgr: &Arc<SyncManager>, batch: &core_sync::UploadB
     }
 }
 
+type PreparedPartition = (
+    String,
+    String,
+    usize,
+    Option<i64>,
+    Option<i64>,
+    Vec<crate::db::SyncMsgRow>,
+    Option<crate::db::SyncConvUpdate>,
+);
+
+struct DecodedBatch {
+    new_record: Option<Vec<u8>>,
+    new_convs: Vec<Conversation>,
+    prepared: Vec<PreparedPartition>,
+    proto_errors: Vec<String>,
+}
+
 async fn process_batch(
     core: &Arc<AppCore>,
     mgr: &Arc<SyncManager>,
     batch: core_sync::UploadBatch,
+    prefetched_dl: Option<DownloadTask>,
 ) -> Result<(), String> {
     if batch.err != 0 {
         return Err(format!("server báo lỗi {}", batch.err));
@@ -1714,9 +1836,12 @@ async fn process_batch(
     let guard = core.session_guard();
     let uid_0 = guard.uid.clone();
 
-    let blob = core_sync::download(&batch.msg_url)
-        .await
-        .map_err(|e| e.to_string())?;
+    let blob = match prefetched_dl {
+        Some(dl) => dl.await.map_err(|e| format!("prefetch join: {e}"))??,
+        None => core_sync::download(&batch.msg_url)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
     if !core.check_session_guard(&guard) {
         return Ok(());
     }
@@ -1752,50 +1877,93 @@ async fn process_batch(
         )
     };
 
+    let is_conv_phase = phase == "conversation";
     let ik_pub = ik.public_key.clone();
     let ik_priv = ik.private_key.clone();
     let ek_priv = ek.private_key.clone();
     let batch_type = batch.batch_type;
-    let dec =
-        tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>), String> {
-            let mut zp = Zproto::new().map_err(|e| e.to_string())?;
-            let mut rec = record;
-            let mut plains = Vec::with_capacity(chunk_ranges.len());
-            let mut total_plain_bytes = 0usize;
-            for (start, end) in chunk_ranges {
-                let chunk = &blob[start..end];
-                let plain = if batch_type == core_sync::BATCH_METADATA {
-                    let m = zp
-                        .decrypt_metadata(chunk, &ik_pub, &ik_priv, &ek_priv)
-                        .map_err(|e| e.to_string())?;
-                    rec = Some(m.session_record);
-                    decompress_bounded(&m.plaintext)?
-                } else {
-                    let rec_ref = rec
-                        .as_ref()
-                        .ok_or_else(|| "chưa có session record".to_string())?;
-                    let decrypted = zp
-                        .decrypt_message(chunk, rec_ref)
-                        .map_err(|e| e.to_string())?;
-                    decompress_bounded(&decrypted)?
-                };
-                total_plain_bytes = total_plain_bytes.saturating_add(plain.len());
-                if total_plain_bytes > MAX_DECOMPRESSED_BATCH_BYTES {
-                    drop(blob);
-                    return Err(format!(
-                        "tổng dữ liệu giải nén của batch vượt 64 MiB ({total_plain_bytes} B)"
-                    ));
-                }
-                plains.push(plain);
+    let me_uid = uid_0.clone();
+    // Chỉ chuyển `gmap` vào `spawn_blocking` khi ở phase `message` để không clone thừa
+    // và giải phóng ngay từng `plain` sau khi parse protobuf (0ms chặn luồng Tokio async).
+    let (conv_gmap, msg_parse_ctx) = if is_conv_phase {
+        (Some(gmap), None)
+    } else {
+        (None, Some((gmap, me_global.clone(), me_uid.clone())))
+    };
+    let dec = tokio::task::spawn_blocking(move || -> Result<DecodedBatch, String> {
+        let mut zp = Zproto::new().map_err(|e| e.to_string())?;
+        let mut rec = record;
+        let mut total_plain_bytes = 0usize;
+        let mut new_convs: Vec<Conversation> = Vec::new();
+        let mut prepared: Vec<PreparedPartition> = Vec::new();
+        let mut proto_errors: Vec<String> = Vec::new();
+        for (start, end) in chunk_ranges {
+            let chunk = &blob[start..end];
+            let plain = if batch_type == core_sync::BATCH_METADATA {
+                let m = zp
+                    .decrypt_metadata(chunk, &ik_pub, &ik_priv, &ek_priv)
+                    .map_err(|e| e.to_string())?;
+                rec = Some(m.session_record);
+                decompress_bounded(&m.plaintext)?
+            } else {
+                let rec_ref = rec
+                    .as_ref()
+                    .ok_or_else(|| "chưa có session record".to_string())?;
+                let decrypted = zp
+                    .decrypt_message(chunk, rec_ref)
+                    .map_err(|e| e.to_string())?;
+                decompress_bounded(&decrypted)?
+            };
+            total_plain_bytes = total_plain_bytes.saturating_add(plain.len());
+            if total_plain_bytes > MAX_DECOMPRESSED_BATCH_BYTES {
+                drop(plain);
+                drop(blob);
+                return Err(format!(
+                    "tổng dữ liệu giải nén của batch vượt 64 MiB ({total_plain_bytes} B)"
+                ));
             }
-            drop(blob);
-            Ok((rec, plains))
+            if is_conv_phase {
+                if let Ok(c_chunk) = proto::parse_conversation_chunk(&plain) {
+                    for c in c_chunk.conversations {
+                        if !c.conv_id.is_empty() {
+                            new_convs.push(c);
+                        }
+                    }
+                }
+            } else if let Some((ref gmap_ref, ref me_g_ref, ref me_u_ref)) = msg_parse_ctx {
+                match proto::parse_message_chunk(&plain) {
+                    Ok(m_chunk) => {
+                        for part in m_chunk.partitions {
+                            let msg_len = part.messages.len();
+                            let min_ts = part.messages.iter().map(|m| m.timestamp as i64).min();
+                            let max_ts = part.messages.iter().map(|m| m.timestamp as i64).max();
+                            if let Some((thread, rows, conv_upd)) =
+                                prepare_partition_batch(&part, gmap_ref, me_g_ref, me_u_ref)
+                            {
+                                prepared.push((
+                                    part.id, thread, msg_len, min_ts, max_ts, rows, conv_upd,
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => proto_errors.push(e.to_string()),
+                }
+            }
+            drop(plain);
+        }
+        drop(blob);
+        Ok(DecodedBatch {
+            new_record: rec,
+            new_convs,
+            prepared,
+            proto_errors,
         })
-        .await
-        .map_err(|e| e.to_string())?;
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let (new_record, plains) = match dec {
-        Ok(pair) => pair,
+    let decoded = match dec {
+        Ok(d) => d,
         Err(e) => {
             if phase == "message" {
                 record_decode_failed_batch(mgr, &batch);
@@ -1806,7 +1974,7 @@ async fn process_batch(
     if !core.check_session_guard(&guard) {
         return Ok(());
     }
-    if let Some(rec) = new_record {
+    if let Some(rec) = decoded.new_record {
         if let Ok(mut st) = mgr.lock() {
             if let Some(sess) = st.sessions.get_mut(&batch.sync_id) {
                 sess.record = Some(rec);
@@ -1817,66 +1985,28 @@ async fn process_batch(
     }
 
     let mut saved: u64 = 0;
-    let mut new_convs: Vec<Conversation> = Vec::new();
-    let me_uid = uid_0.clone();
-    if phase == "conversation" {
-        for plain in &plains {
-            if let Ok(chunk) = proto::parse_conversation_chunk(plain) {
-                for c in chunk.conversations {
-                    if !c.conv_id.is_empty() {
-                        new_convs.push(c);
-                    }
-                }
+    let new_convs = decoded.new_convs;
+    if !is_conv_phase {
+        if !decoded.proto_errors.is_empty() {
+            for e in &decoded.proto_errors {
+                slog(
+                    core,
+                    format!(
+                        "PROTO DECODE ERR sid={} idx={}: {e}",
+                        batch.sync_id, batch.idx
+                    ),
+                );
             }
-        }
-    } else {
-        // Giải mã protobuf + chuẩn hoá thành batch phẳng rồi đẩy toàn bộ ghi SQLite vào
-        // `spawn_blocking` (1 transaction duy nhất/partition -> ~15ms thay vì 24s, không nghẽn UI/Tokio).
-        let mut prepared: Vec<(
-            String,
-            String,
-            usize,
-            Option<i64>,
-            Option<i64>,
-            Vec<crate::db::SyncMsgRow>,
-            Option<crate::db::SyncConvUpdate>,
-        )> = Vec::new();
-        let mut had_proto_decode_error = false;
-        for plain in &plains {
-            match proto::parse_message_chunk(plain) {
-                Ok(chunk) => {
-                    for part in chunk.partitions {
-                        let msg_len = part.messages.len();
-                        let min_ts = part.messages.iter().map(|m| m.timestamp as i64).min();
-                        let max_ts = part.messages.iter().map(|m| m.timestamp as i64).max();
-                        if let Some((thread, rows, conv_upd)) =
-                            prepare_partition_batch(&part, &gmap, &me_global, &me_uid)
-                        {
-                            prepared.push((part.id, thread, msg_len, min_ts, max_ts, rows, conv_upd));
-                        }
-                    }
-                }
-                Err(e) => {
-                    had_proto_decode_error = true;
-                    slog(
-                        core,
-                        format!(
-                            "PROTO DECODE ERR sid={} idx={}: {e}",
-                            batch.sync_id, batch.idx
-                        ),
-                    );
-                }
-            }
-        }
-        if had_proto_decode_error {
             record_decode_failed_batch(mgr, &batch);
         }
+        let prepared = decoded.prepared;
         if !prepared.is_empty() {
             let db = core.db.clone();
             let core_chk = core.clone();
             let guard_chk = guard.clone();
             let results = tokio::task::spawn_blocking(move || {
                 let mut out = Vec::with_capacity(prepared.len());
+                let mut wm_batch = Vec::with_capacity(prepared.len());
                 for (part_id, thread, msg_len, min_ts, max_ts, rows, conv_upd) in prepared {
                     if !core_chk.check_session_guard(&guard_chk) {
                         break;
@@ -1884,15 +2014,18 @@ async fn process_batch(
                     let t_save = Instant::now();
                     let n = db.save_sync_partition_batch(&thread, &rows, conv_upd.as_ref());
                     let pkey = normalize_partition(&part_id);
-                    db.upsert_sync_watermark(
-                        &pkey,
-                        &thread,
+                    wm_batch.push((
+                        pkey,
+                        thread,
                         min_ts.unwrap_or(0),
                         max_ts.unwrap_or(0),
                         false,
-                    );
+                    ));
                     let save_ms = t_save.elapsed().as_millis();
                     out.push((part_id, msg_len, min_ts, n, save_ms));
+                }
+                if !wm_batch.is_empty() && core_chk.check_session_guard(&guard_chk) {
+                    db.upsert_sync_watermarks_batch(&wm_batch);
                 }
                 out
             })
@@ -1932,8 +2065,7 @@ async fn process_batch(
     }
     // Registry hội thoại: lưu mọi conversation nhận ở phase conversation —
     // gồm cả thread ẩn/người lạ/OA/Cloud `My Documents` mà `get-last-msgs` không trả.
-    let mut gmap = gmap;
-    if phase == "conversation" && !new_convs.is_empty() {
+    if let Some(mut gmap) = conv_gmap.filter(|_| is_conv_phase && !new_convs.is_empty()) {
         // Giải mã ngay các `globalId` 32 ký tự chưa có trong `gmap` trong phase conversation:
         // - Tách riêng `group/` (nhóm) và `oneone/`/`oa/`/`page/` (cá nhân/OA/Cloud).
         // - Nhóm giải mã qua `decrypt_global_ids` + `group_infos_bulk` (`getmg-v2`),
@@ -2072,6 +2204,8 @@ async fn process_batch(
         if !core.check_session_guard(&guard) {
             return Ok(());
         }
+        let mut user_pairs: Vec<(String, String)> = Vec::with_capacity(new_convs.len());
+        let mut group_ids: Vec<String> = Vec::new();
         for c in &new_convs {
             let (id, ctype, name) =
                 resolve_conversation(&c.conv_id, c.conv_type, &gmap, &me_global, &me_uid);
@@ -2079,7 +2213,7 @@ async fn process_batch(
                 continue;
             }
             if !name.is_empty() {
-                core.db.remember_user(&id, &name);
+                user_pairs.push((id.clone(), name));
             }
             // Nhóm từ sync-v2 (`conv_type=2`): chỉ đưa id nhóm thật (không phải
             // globalId 32 ký tự viết hoa chưa map) vào registry id nhóm để tránh
@@ -2088,8 +2222,25 @@ async fn process_batch(
             // conversation — hội thoại chỉ được materialize khi tin nhắn thật về
             // trong `save_partition`.
             if ctype == "group" && !crate::chat::looks_like_global_id(&id) {
-                core.db.merge_group_ids(std::slice::from_ref(&id));
+                group_ids.push(id);
             }
+        }
+        if !user_pairs.is_empty() || !group_ids.is_empty() {
+            let db = core.db.clone();
+            let core_chk = core.clone();
+            let guard_chk = guard.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if !core_chk.check_session_guard(&guard_chk) {
+                    return;
+                }
+                if !user_pairs.is_empty() {
+                    db.remember_users_batch(&user_pairs);
+                }
+                if !group_ids.is_empty() {
+                    db.merge_group_ids(&group_ids);
+                }
+            })
+            .await;
         }
     }
     {
@@ -2743,12 +2894,13 @@ async fn on_message_session_finished(
         let db = core.db.clone();
         let core_chk = core.clone();
         let guard_chk = guard.clone();
+        let wm_batch: Vec<(String, String, i64, i64, bool)> = finished_marks
+            .into_iter()
+            .map(|(k, max_ts)| (k, String::new(), 0, max_ts, true))
+            .collect();
         let _ = tokio::task::spawn_blocking(move || {
-            for (k, max_ts) in finished_marks {
-                if !core_chk.check_session_guard(&guard_chk) {
-                    break;
-                }
-                db.upsert_sync_watermark(&k, "", 0, max_ts, true);
+            if core_chk.check_session_guard(&guard_chk) {
+                db.upsert_sync_watermarks_batch(&wm_batch);
             }
         })
         .await;
