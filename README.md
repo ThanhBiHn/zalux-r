@@ -33,9 +33,11 @@ Tải trực tiếp tại trang [**GitHub Releases**](https://github.com/todo-la
 
 | Hệ điều hành | Đồ họa GPU | Gói cài đặt | Tự động cập nhật |
 |---|---|---|---|
-| **Windows** (10 / 11 x64) | DirectX GPUI | `Zalux-Setup-x64.exe` (Cài đặt) · `zalux-r-windows-x64.zip` (Portable) | Hỗ trợ trực tiếp |
+| **Windows** (10 1903+ / 11 x64) | DirectX GPUI | `Zalux-Setup-x64.exe` (Cài đặt) · `zalux-r-windows-x64.zip` (Portable) | Hỗ trợ trực tiếp |
 | **macOS** (Apple Silicon & Intel) | Metal GPUI | `Zalux-macos-arm64.dmg` · `Zalux-macos-x64.dmg` · `.app.tar.gz` | Hỗ trợ trực tiếp |
 | **Linux** (x86_64 · Wayland & X11) | Vulkan GPUI | `Zalux-*-x86_64.AppImage` · `.deb` (Ubuntu/Debian) · `.rpm` (Fedora) | Hỗ trợ trực tiếp trên `.AppImage` |
+
+> **Lưu ý Windows:** Zalux yêu cầu tối thiểu **Windows 10 phiên bản 1903 (build 18362)** trở lên (hoặc Windows 11 x64) do GPUI sử dụng API DPI `GetSystemMetricsForDpi` (từ Windows 10 1607) và thư viện ICU tích hợp sẵn của hệ điều hành (từ 1903). Các bản đời cũ hơn như Windows 10 LTSC 2015 (1507) hiện chưa được hỗ trợ.
 
 ---
 
