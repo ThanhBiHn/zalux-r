@@ -11,8 +11,8 @@ AppName=Zali
 AppVersion={#MyAppVersion}
 AppVerName=Zali {#MyAppVersion}
 AppPublisher=Zalux Contributors
-AppPublisherURL=https://github.com/todo-laterx/zalux-r
-AppSupportURL=https://github.com/todo-laterx/zalux-r/issues
+AppPublisherURL=https://github.com/ThanhBiHn/zalux-r
+AppSupportURL=https://github.com/ThanhBiHn/zalux-r/issues
 DefaultDirName={autopf}\Zali
 DefaultGroupName=Zali
 DisableProgramGroupPage=yes
@@ -40,6 +40,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\target\release\zali.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zali.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zali.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\zali-windows-x64\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\zali-windows-x64\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\zali-windows-x64\bin\FFMPEG-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist

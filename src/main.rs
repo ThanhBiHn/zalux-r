@@ -340,6 +340,9 @@ fn main() {
     // Đánh dấu mốc boot cho startup grace gate của tray/SNI menu echo.
     system::note_boot();
 
+    #[cfg(target_os = "windows")]
+    system::updater::wait_for_previous_version();
+
     // Chống mở trùng nhiều instance (Linux / Windows / macOS):
     // nếu đã có Zali đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
     let Some(_instance_guard) = system::single_instance::acquire_or_activate() else {

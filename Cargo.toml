@@ -7,12 +7,12 @@ members = [
 
 [package]
 name = "zali"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Zali - native desktop client for Zalo"
 license = "GPL-3.0-only"
 authors = ["Zalux Contributors"]
-repository = "https://github.com/todo-laterx/zalux-r"
+repository = "https://github.com/ThanhBiHn/zalux-r"
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }

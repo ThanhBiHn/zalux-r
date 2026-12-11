@@ -40,7 +40,7 @@ env:
 jobs:
   linux-deb-appimage:
     name: Linux (.deb + .AppImage)
-    if: github.event_name == 'push' || inputs.build_linux_deb_appimage
+    if: inputs.build_linux_deb_appimage
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -82,7 +82,7 @@ jobs:
 
   linux-rpm:
     name: Linux (.rpm Fedora)
-    if: github.event_name == 'push' || inputs.build_linux_rpm
+    if: inputs.build_linux_rpm
     runs-on: ubuntu-24.04
     container:
       image: fedora:42
@@ -215,6 +215,7 @@ jobs:
           Copy-Item target/release/zali.exe dist/zali-windows-x64/zali.exe -Force
           Copy-Item assets/zali.ico dist/zali-windows-x64/zali.ico -Force
           Copy-Item assets/zali.png dist/zali-windows-x64/zali.png -Force
+          Copy-Item LICENSE dist/zali-windows-x64/LICENSE -Force
           Compress-Archive -Path dist/zali-windows-x64/* -DestinationPath dist/zali-windows-x64.zip -Force
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\zali.iss"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -226,7 +227,7 @@ jobs:
 
   macos-arm64:
     name: macOS (Apple Silicon arm64)
-    if: github.event_name == 'push' || inputs.build_macos_arm64
+    if: inputs.build_macos_arm64
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -324,7 +325,7 @@ jobs:
 
   macos-x64:
     name: macOS (Intel x64)
-    if: github.event_name == 'push' || inputs.build_macos_x64
+    if: inputs.build_macos_x64
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -436,6 +437,7 @@ jobs:
       # Cài dependency ở bước riêng, KHÔNG có secret trong env: mã cài đặt của gói
       # PyPI không đọc được khoá ký updater. Ghim phiên bản để build tái lập được.
       - name: Install signing dependency
+        if: env.ZALUX_UPDATER_PUBKEY != ''
         run: python3 -m pip install --break-system-packages "cryptography==51.0.1"
       - name: Generate latest.json & SHA256SUMS.txt
         env:
@@ -447,6 +449,16 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Release tag must match Cargo.toml (v$VERSION)"
+            exit 1
+          fi
+          if { [ -n "$ZALUX_UPDATER_PUBKEY" ] && [ -z "$UPDATER_SIGNING_KEY" ]; } ||
+             { [ -z "$ZALUX_UPDATER_PUBKEY" ] && [ -n "$UPDATER_SIGNING_KEY" ]; }; then
+            echo "::error::Configure both updater signing keys together"
+            exit 1
+          fi
           python3 scripts/generate-latest-json.py \
             --version "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -457,4 +469,5 @@ jobs:
           tag_name: ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
           draft: ${{ inputs.draft_release_tag != '' }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: release-assets/*

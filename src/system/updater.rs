@@ -1,7 +1,7 @@
-//! Bộ tự cập nhật thuần Rust (Phương án 1) cho Zalux đa nền tảng (Linux / Windows / macOS).
+//! Bộ tự cập nhật thuần Rust (Phương án 1) cho Zali đa nền tảng (Linux / Windows / macOS).
 //!
 //! Quy trình an toàn:
-//! 1. Đọc `latest.json` từ GitHub Releases (`todo-laterx/zalux-r`), có fallback nhẹ sang
+//! 1. Đọc `latest.json` từ GitHub Releases (`ThanhBiHn/zalux-r`), có fallback nhẹ sang
 //!    GitHub Releases API nếu bản phát hành chưa kèm `latest.json`.
 //! 2. So sánh phiên bản theo chuẩn SemVer (`semver::Version`).
 //! 3. Tải bản đầy đủ cho đúng OS/kiến trúc vào thư mục tạm (`<data_dir>/updates/`) với tiến
@@ -28,18 +28,18 @@ use sha2::{Digest, Sha256};
 
 use crate::system::window_state;
 
-// Zali needs a dedicated release channel before enabling the updater.
-pub const UPDATES_ENABLED: bool = false;
-pub const GITHUB_REPO: &str = "todo-laterx/zalux-r";
-pub const GITHUB_URL: &str = "https://github.com/todo-laterx/zalux-r";
-pub const RELEASES_URL: &str = "https://github.com/todo-laterx/zalux-r/releases";
-pub const ISSUES_URL: &str = "https://github.com/todo-laterx/zalux-r/issues";
+// The Zali update channel currently publishes Windows builds.
+pub const UPDATES_ENABLED: bool = cfg!(target_os = "windows");
+pub const GITHUB_REPO: &str = "ThanhBiHn/zalux-r";
+pub const GITHUB_URL: &str = "https://github.com/ThanhBiHn/zalux-r";
+pub const RELEASES_URL: &str = "https://github.com/ThanhBiHn/zalux-r/releases";
+pub const ISSUES_URL: &str = "https://github.com/ThanhBiHn/zalux-r/issues";
 pub const LATEST_MANIFEST_URL: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/latest/download/latest.json";
+    "https://github.com/ThanhBiHn/zalux-r/releases/latest/download/latest.json";
 pub const LATEST_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases/latest";
+    "https://api.github.com/repos/ThanhBiHn/zalux-r/releases/latest";
 pub const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases?per_page=15";
+    "https://api.github.com/repos/ThanhBiHn/zalux-r/releases?per_page=15";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,9 +53,9 @@ pub enum InstallKind {
     LinuxAppImage(PathBuf),
     /// Binary chạy độc lập nằm trong thư mục user có quyền ghi (Linux portable hoặc Windows `.exe`).
     PortableBinary(PathBuf),
-    /// Cài đặt cấp hệ thống (vd `/usr/bin/zalux-r` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
+    /// Cài đặt cấp hệ thống (vd `/usr/bin/zali` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
     SystemPackage,
-    /// macOS chạy bên trong bundle `Zalux.app`.
+    /// macOS chạy bên trong bundle `Zali.app`.
     MacAppBundle(PathBuf),
 }
 
@@ -178,8 +178,6 @@ struct ManifestFile {
     #[serde(default)]
     pub_date: String,
     #[serde(default)]
-    release_url: String,
-    #[serde(default)]
     platforms: HashMap<String, ManifestPlatform>,
 }
 
@@ -294,7 +292,7 @@ pub fn detect_install_kind() -> InstallKind {
 
 #[cfg(target_os = "macos")]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    // .../Zalux.app/Contents/MacOS/zalux-r -> .../Zalux.app
+    // .../Zali.app/Contents/MacOS/zali -> .../Zali.app
     let macos_dir = exe.parent()?;
     if macos_dir.file_name()?.to_str()? != "MacOS" {
         return None;
@@ -315,7 +313,7 @@ fn is_parent_writable(target: &Path) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
-    let probe = parent.join(format!(".zalux-write-probe-{}", std::process::id()));
+    let probe = parent.join(format!(".zali-write-probe-{}", std::process::id()));
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -336,7 +334,7 @@ pub fn cleanup_stale_update_files() {
         if old.exists() {
             let _ = fs::remove_file(&old);
         }
-        let tmp = append_suffix(&exe, ".zalux-update.tmp");
+        let tmp = append_suffix(&exe, ".zali-update.tmp");
         if tmp.exists() {
             let _ = fs::remove_file(&tmp);
         }
@@ -388,28 +386,19 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
-/// Chỉ cho phép tải gói cập nhật qua HTTPS từ GitHub Releases hợp lệ của repo Zalux.
+/// Chỉ cho phép tải gói cập nhật qua HTTPS từ GitHub Releases hợp lệ của repo Zali.
 pub fn is_allowed_download_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw.trim()) else {
         return false;
     };
-    if url.scheme() != "https" {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host_lc = host.to_ascii_lowercase();
-    if host_lc == "github.com" {
-        let prefix = format!("/{GITHUB_REPO}/releases/");
-        return url.path().starts_with(&prefix);
-    }
-    matches!(
-        host_lc.as_str(),
-        "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    )
+    let prefix = format!("/{GITHUB_REPO}/releases/download/");
+    url.scheme() == "https"
+        && url.host_str() == Some("github.com")
+        && url.path().starts_with(&prefix)
+        && url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("zali-"))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -460,11 +449,7 @@ pub fn parse_manifest(raw_json: &str, platform_key: &str) -> Result<UpdateReleas
     if semver::Version::parse(&version).is_err() {
         return Err(format!("Phiên bản trong manifest không hợp lệ: {}", manifest.version));
     }
-    let release_url = if manifest.release_url.trim().is_empty() {
-        format!("{RELEASES_URL}/tag/v{version}")
-    } else {
-        manifest.release_url.trim().to_string()
-    };
+    let release_url = format!("{RELEASES_URL}/tag/v{version}");
 
     let plat = manifest.platforms.get(platform_key);
     let (asset_url, sha256, signature, size_bytes) = if let Some(p) = plat {
@@ -524,7 +509,25 @@ fn compact_release_notes(raw: &str) -> String {
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(format!("zalux-r/{CURRENT_VERSION}"))
+        .user_agent(format!("zali/{CURRENT_VERSION}"))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() < 10
+                && url.scheme() == "https"
+                && matches!(
+                    url.host_str(),
+                    Some("github.com"
+                        | "api.github.com"
+                        | "objects.githubusercontent.com"
+                        | "release-assets.githubusercontent.com"
+                        | "github-releases.githubusercontent.com")
+                )
+            {
+                attempt.follow()
+            } else {
+                attempt.error("Redirect outside the GitHub update channel")
+            }
+        }))
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .build()
@@ -619,29 +622,13 @@ pub fn format_release_date(iso: &str) -> String {
     }
 }
 
-/// Cho phép ghi đè URL manifest bằng `ZALUX_UPDATE_MANIFEST_URL` khi test bản build nội bộ
-/// (chỉ chấp nhận `https://` hoặc `http://127.0.0.1` / `http://localhost`).
-fn effective_manifest_url() -> String {
-    if let Ok(custom) = std::env::var("ZALUX_UPDATE_MANIFEST_URL") {
-        let u = custom.trim();
-        if u.starts_with("https://")
-            || u.starts_with("http://127.0.0.1")
-            || u.starts_with("http://localhost")
-        {
-            return u.to_string();
-        }
-    }
-    LATEST_MANIFEST_URL.to_string()
-}
-
 /// Kiểm tra phiên bản mới từ `latest.json` (fallback nhẹ sang GitHub Releases API khi 404).
 pub async fn check_for_updates() -> Result<CheckOutcome, String> {
     let client = build_http_client(Duration::from_secs(15))?;
     let plat_key = current_platform_key();
-    let manifest_url = effective_manifest_url();
 
     let resp = client
-        .get(&manifest_url)
+        .get(LATEST_MANIFEST_URL)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -745,8 +732,8 @@ where
     fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
 
     let ext = url_asset_extension(url);
-    let tmp_path = dir.join(format!("zalux-{}.part", release.version));
-    let final_path = dir.join(format!("zalux-{}{}", release.version, ext));
+    let tmp_path = dir.join(format!("zali-{}.part", release.version));
+    let final_path = dir.join(format!("zali-{}{}", release.version, ext));
     let _ = fs::remove_file(&tmp_path);
 
     let mut file =
@@ -828,7 +815,7 @@ fn url_asset_extension(url: &str) -> &'static str {
     }
 }
 
-/// Áp dụng gói cập nhật đã xác thực và khởi động lại Zalux (atomic swap theo OS).
+/// Áp dụng gói cập nhật đã xác thực và khởi động lại Zali (atomic swap theo OS).
 pub fn apply_and_relaunch(kind: &InstallKind, staged_path: &Path) -> Result<(), String> {
     if !staged_path.exists() {
         return Err("Không tìm thấy tệp cập nhật đã tải".into());
@@ -865,10 +852,10 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
     let parent = target
         .parent()
         .ok_or_else(|| "Không xác định được thư mục cài đặt hiện tại".to_string())?;
-    let incoming = append_suffix(target, ".zalux-update.tmp");
+    let incoming = append_suffix(target, ".zali-update.tmp");
     let _ = fs::remove_file(&incoming);
 
-    // Nếu trên Windows tải về dạng .zip thì giải nén zalux-r.exe ra `incoming`.
+    // Nếu trên Windows tải về dạng .zip thì giải nén zali.exe ra `incoming`.
     #[cfg(target_os = "windows")]
     if staged_path
         .extension()
@@ -911,11 +898,42 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
 
     let _ = fs::remove_file(staged_path);
 
-    std::process::Command::new(target)
+    let mut command = std::process::Command::new(target);
+    #[cfg(target_os = "windows")]
+    command.arg(format!("--zali-update-parent={}", std::process::id()));
+    command
         .spawn()
         .map_err(|e| format!("Đã cập nhật xong nhưng không thể tự mở lại ứng dụng: {e}"))?;
 
     Ok(())
+}
+
+/// Wait for the previous executable to release its single-instance mutex.
+#[cfg(target_os = "windows")]
+pub fn wait_for_previous_version() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    let Some(pid) = std::env::args_os().skip(1).find_map(|arg| {
+        arg.to_str()?
+            .strip_prefix("--zali-update-parent=")?
+            .parse::<u32>()
+            .ok()
+    }) else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            WaitForSingleObject(process, 20_000);
+            CloseHandle(process);
+        }
+    }
 }
 
 /// Lệnh PowerShell giải nén an toàn qua biến môi trường (tránh lỗi `-Command` nối chuỗi
@@ -925,7 +943,7 @@ const WINDOWS_EXPAND_ARCHIVE_CMD: &str =
     "Expand-Archive -LiteralPath $env:ZALUX_UPDATE_ZIP -DestinationPath $env:ZALUX_UPDATE_DEST -Force";
 
 /// Đồng bộ các tài nguyên đi kèm gói Windows (`bin/ffmpeg.exe`, `bin/ffprobe.exe`,
-/// `bin/FFMPEG-LICENSE.txt`, `zalux.png`, `zalux.ico`) từ thư mục giải nén sang thư mục cài đặt.
+/// `bin/FFMPEG-LICENSE.txt`, `zali.png`, `zali.ico`) từ thư mục giải nén sang thư mục cài đặt.
 ///
 /// Cho phép người dùng đang ở bản cũ (vd `v1.0.1`) tự cập nhật bằng `.zip` nhận luôn bộ giải mã
 /// video `bin/ffmpeg.exe` + `bin/ffprobe.exe` mà không cần cài lại `Setup.exe`.
@@ -942,7 +960,7 @@ fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(),
                 continue;
             }
             let dst = dst_bin.join(name);
-            let tmp = append_suffix(&dst, ".zalux-update.tmp");
+            let tmp = append_suffix(&dst, ".zali-update.tmp");
             let _ = fs::remove_file(&tmp);
             if let Err(e) = fs::copy(&src, &tmp) {
                 let _ = fs::remove_file(&tmp);
@@ -954,7 +972,7 @@ fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(),
             if let Err(e) = fs::rename(&tmp, &dst) {
                 let _ = fs::remove_file(&tmp);
                 // Nếu `ffmpeg.exe` cũ đang bận chạy nhưng đã tồn tại trên đĩa, giữ nguyên bản cũ
-                // thay vì làm hỏng lượt cập nhật chính `zalux-r.exe`.
+                // thay vì làm hỏng lượt cập nhật chính `zali.exe`.
                 if dst.is_file() {
                     continue;
                 }
@@ -962,7 +980,7 @@ fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(),
             }
         }
     }
-    for asset in ["zalux.png", "zalux.ico"] {
+    for asset in ["zali.png", "zali.ico"] {
         let src = extract_dir.join(asset);
         let dst = install_dir.join(asset);
         if src.is_file() && !dst.is_file() {
@@ -1002,7 +1020,7 @@ fn extract_windows_exe_from_zip(
         return Err("Giải nén gói cập nhật Windows thất bại".into());
     }
 
-    let candidate = extract_dir.join("zalux-r.exe");
+    let candidate = extract_dir.join("zali.exe");
     let found = if candidate.exists() {
         Some(candidate)
     } else {
@@ -1013,7 +1031,7 @@ fn extract_windows_exe_from_zip(
         })
     };
     let Some(exe) = found else {
-        return Err("Không tìm thấy zalux-r.exe trong gói cập nhật".into());
+        return Err("Không tìm thấy zali.exe trong gói cập nhật".into());
     };
     fs::copy(&exe, out_exe).map_err(|e| format!("Không thể chép tệp thực thi mới: {e}"))?;
     if let Err(err) = sync_windows_bundle_dir(&extract_dir, parent) {
@@ -1049,15 +1067,15 @@ fn apply_macos_bundle_swap_and_relaunch(
                 .map(|e| e.path())
                 .find(|p| p.extension().and_then(|x| x.to_str()) == Some("app"))
         })
-        .ok_or_else(|| "Không tìm thấy Zalux.app trong gói cập nhật".to_string())?;
+        .ok_or_else(|| "Không tìm thấy Zali.app trong gói cập nhật".to_string())?;
 
     let backup = append_suffix(bundle_path, ".old");
     let _ = fs::remove_dir_all(&backup);
     fs::rename(bundle_path, &backup)
-        .map_err(|e| format!("Không thể dự phòng Zalux.app cũ: {e}"))?;
+        .map_err(|e| format!("Không thể dự phòng Zali.app cũ: {e}"))?;
     if let Err(err) = fs::rename(&new_bundle, bundle_path) {
         let _ = fs::rename(&backup, bundle_path);
-        return Err(format!("Không thể thay thế Zalux.app mới: {err}"));
+        return Err(format!("Không thể thay thế Zali.app mới: {err}"));
     }
     let _ = fs::remove_dir_all(&backup);
     let _ = fs::remove_dir_all(&extract_dir);
@@ -1067,7 +1085,7 @@ fn apply_macos_bundle_swap_and_relaunch(
         .arg("-n")
         .arg(bundle_path)
         .spawn()
-        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại Zalux.app: {e}"))?;
+        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại Zali.app: {e}"))?;
 
     Ok(())
 }
@@ -1103,23 +1121,26 @@ mod tests {
     #[test]
     fn download_url_allowlist_blocks_http_and_untrusted_hosts() {
         assert!(is_allowed_download_url(
-            "https://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+            "https://github.com/ThanhBiHn/zalux-r/releases/download/v2.0.0/zali-windows-x64.zip"
         ));
-        assert!(is_allowed_download_url(
+        assert!(!is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/foo"
         ));
         assert!(!is_allowed_download_url(
-            "http://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+            "http://github.com/ThanhBiHn/zalux-r/releases/download/v2.0.0/zali-windows-x64.zip"
         ));
         assert!(!is_allowed_download_url(
-            "https://github.com/evil-user/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+            "https://github.com/evil-user/zalux-r/releases/download/v2.0.0/zali-windows-x64.zip"
         ));
-        assert!(!is_allowed_download_url("https://example.com/zalux.AppImage"));
+        assert!(!is_allowed_download_url(
+            "https://github.com/ThanhBiHn/zalux-r/releases/download/v2.0.0/zalux-r-windows-x64.zip"
+        ));
+        assert!(!is_allowed_download_url("https://example.com/zali.AppImage"));
     }
 
     #[test]
     fn sha256_and_ed25519_verification_roundtrip() {
-        let payload = b"zalux-release-binary-bytes";
+        let payload = b"zali-release-binary-bytes";
         let digest = sha256_hex(payload);
         assert!(verify_sha256_hex(&digest, &digest).is_ok());
         assert!(verify_sha256_hex(&digest, &"0".repeat(64)).is_err());
@@ -1143,7 +1164,7 @@ mod tests {
             "pub_date": "2026-12-09T12:00:00Z",
             "platforms": {
                 "linux-x86_64-appimage": {
-                    "url": "https://github.com/todo-laterx/zalux-r/releases/download/v2.1.0/Zalux-2.1.0-x86_64.AppImage",
+                    "url": "https://github.com/ThanhBiHn/zalux-r/releases/download/v2.1.0/Zali-2.1.0-x86_64.AppImage",
                     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "sig": "AAAA",
                     "size": 25000000
@@ -1160,14 +1181,14 @@ mod tests {
         assert!(missing_plat.asset_url.is_none());
         assert_eq!(
             missing_plat.release_url,
-            "https://github.com/todo-laterx/zalux-r/releases/tag/v2.1.0"
+            "https://github.com/ThanhBiHn/zalux-r/releases/tag/v2.1.0"
         );
 
         let bad_json = r#"{
             "version": "2.1.0",
             "platforms": {
                 "linux-x86_64-appimage": {
-                    "url": "https://evil.example/zalux.AppImage"
+                    "url": "https://evil.example/zali.AppImage"
                 }
             }
         }"#;
@@ -1222,7 +1243,7 @@ mod tests {
     #[test]
     fn sync_windows_bundle_dir_copies_ffmpeg_tools_and_missing_assets() {
         let base = std::env::temp_dir().join(format!(
-            "zalux-updater-bundle-test-{}",
+            "zali-updater-bundle-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1234,7 +1255,7 @@ mod tests {
         fs::write(extract.join("bin/ffmpeg.exe"), b"fake-ffmpeg").unwrap();
         fs::write(extract.join("bin/ffprobe.exe"), b"fake-ffprobe").unwrap();
         fs::write(extract.join("bin/FFMPEG-LICENSE.txt"), b"GPL-3.0").unwrap();
-        fs::write(extract.join("zalux.png"), b"png-bytes").unwrap();
+        fs::write(extract.join("zali.png"), b"png-bytes").unwrap();
 
         sync_windows_bundle_dir(&extract, &install).unwrap();
 
@@ -1250,7 +1271,7 @@ mod tests {
             fs::read(install.join("bin/FFMPEG-LICENSE.txt")).unwrap(),
             b"GPL-3.0"
         );
-        assert_eq!(fs::read(install.join("zalux.png")).unwrap(), b"png-bytes");
+        assert_eq!(fs::read(install.join("zali.png")).unwrap(), b"png-bytes");
 
         let _ = fs::remove_dir_all(&base);
     }

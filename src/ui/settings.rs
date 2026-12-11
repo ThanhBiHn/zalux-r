@@ -3109,7 +3109,7 @@ impl SettingsModalView {
                     .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
                     .child(footer_link(
                         "set-sys-link-rel",
-                        t(lang, "Bản phát hành Zalux", "Zalux releases"),
+                        t(lang, "Bản phát hành Zali", "Zali releases"),
                         updater::RELEASES_URL,
                         pal,
                     ))

@@ -73,4 +73,4 @@ sudo apt install -y libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x
    - Go to **Actions → Cross-Platform Release → Run workflow**.
    - Toggle only the targets you want to test (by default `Linux (.deb + .AppImage)` and `Windows (x64 .zip)` are checked while `macOS` 10×-quota runners are unchecked to conserve private Actions minutes).
    - Optionally fill `draft_release_tag` (e.g. `v1.0.1-rc1`) to test generating a Draft GitHub Release + `latest.json` + `SHA256SUMS.txt`.
-4. **Official Release:** Push a `v*` tag (e.g. `git tag v1.1.0 && git push origin v1.1.0`) to build all platforms and publish the signed release automatically.
+4. **Official Release:** Push a `v*` tag that matches the Cargo version to build and publish the Windows packages and update manifest. Use manual workflow inputs for Linux and macOS.

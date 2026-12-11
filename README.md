@@ -60,7 +60,7 @@ Xem chi tiết thư viện hệ thống và cách đóng gói từng nền tản
 
 ## Phát hành
 
-Workflow GitHub Actions đóng gói Zali cho Windows, macOS và Linux. Kênh tự cập nhật của Zali hiện chưa mở.
+Zali cho Windows kiểm tra bản mới tại [GitHub Releases](https://github.com/ThanhBiHn/zalux-r/releases). Tag phiên bản chạy workflow Windows và tạo manifest cập nhật có mã kiểm tra SHA-256. Các gói Linux và macOS có thể dựng thủ công qua GitHub Actions.
 
 ## Giấy phép, Nhãn hiệu & Đóng góp
 
