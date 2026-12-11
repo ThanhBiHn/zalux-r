@@ -1,4 +1,4 @@
-//! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! Zali — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -73,9 +73,9 @@ fn open_main_window(
         WindowBounds::Windowed(bounds)
     };
     let initial_title = if logged_in && !me_name.is_empty() {
-        format!("Zalux - {me_name}")
+        format!("Zali - {me_name}")
     } else {
-        "Zalux".to_string()
+        "Zali".to_string()
     };
 
     let opts = WindowOptions {
@@ -88,7 +88,7 @@ fn open_main_window(
         show: !selftest::is_headless_self_test(),
         is_resizable: true,
         is_minimizable: true,
-        app_id: Some("zalux-r".to_string()),
+        app_id: Some("zali".to_string()),
         window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
         window_decorations: Some(WindowDecorations::Server),
         icon,
@@ -208,7 +208,7 @@ fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
 }
 
 /// Bỏ qua `SIGPIPE` và chuyển hướng `stdout`/`stderr` sang tệp log quay vòng an toàn
-/// (`~/.local/share/me.zalo.lite.unofficial/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
+/// (`~/.local/share/io.zali.Zali/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
 /// Tránh tuyệt đối lỗi `EIO` / `EPIPE` làm `eprintln!` panic chết task WS/sync khi
 /// terminal hoặc PTY mẹ bị đóng. Đặt `ZALUX_STDERR=1` để giữ nguyên đầu ra terminal.
 #[cfg(unix)]
@@ -258,7 +258,7 @@ fn configure_safe_stdio_log() {
         });
 
     if let Some(mut file) = target_file {
-        let _ = writeln!(file, "\n--- zalux-r start pid={} ---", std::process::id());
+        let _ = writeln!(file, "\n--- zali start pid={} ---", std::process::id());
         let fd = file.as_raw_fd();
         unsafe {
             let _ = dup2(fd, 1);
@@ -341,7 +341,7 @@ fn main() {
     system::note_boot();
 
     // Chống mở trùng nhiều instance (Linux / Windows / macOS):
-    // nếu đã có Zalux đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
+    // nếu đã có Zali đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
     let Some(_instance_guard) = system::single_instance::acquire_or_activate() else {
         return;
     };
@@ -352,15 +352,15 @@ fn main() {
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
-    let app_icon = image::load_from_memory(include_bytes!("../assets/zalux.png"))
+    let app_icon = image::load_from_memory(include_bytes!("../assets/zali.png"))
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
-    // cửa sổ cuối cùng — Zalux mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
+    // cửa sổ cuối cùng — Zali mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(ui::icons::ZaluxAssets)
+        .with_assets(ui::icons::ZaliAssets)
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
 
@@ -417,10 +417,10 @@ fn main() {
                 KeyBinding::new("cmd-w", CloseActiveWindow, None),
             ]);
             cx.set_menus(vec![
-                Menu::new("Zalux").items([
+                Menu::new("Zali").items([
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Zalux", AppQuit),
+                    MenuItem::action("Quit Zali", AppQuit),
                 ]),
                 Menu::new("Edit").items([
                     MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),

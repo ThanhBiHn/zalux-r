@@ -1,4 +1,4 @@
-//! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
+//! Root GPUI Shell và điều phối toàn bộ giao diện Zali (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 pub mod active_call_window;
 pub mod bubbles;
@@ -46,7 +46,7 @@ const COMPACT_SIDEBAR_BP: f64 = 900.0;
 /// Ngưỡng chuyển bảng Thông tin hội thoại (Info) sang ngăn kéo nổi phủ mép phải khung chat.
 const OVERLAY_INFO_BP: f64 = 1160.0;
 
-/// Cửa sổ chính của Zalux trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
+/// Cửa sổ chính của Zali trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
     store: Entity<AppStore>,
@@ -724,9 +724,9 @@ impl Render for RootShell {
         }
 
         let title = if logged_in && !me_name.is_empty() {
-            format!("Zalux - {me_name}")
+            format!("Zali - {me_name}")
         } else {
-            "Zalux".to_string()
+            "Zali".to_string()
         };
         if title != self.last_window_title {
             self.last_window_title = title.clone();
@@ -739,7 +739,7 @@ impl Render for RootShell {
 
         if !logged_in {
             let mut login_root = div()
-                .id("zalux-root-login")
+                .id("zalioot-login")
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
                 .relative()
@@ -801,7 +801,7 @@ impl Render for RootShell {
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
         let mut root = div()
-            .id("zalux-root-shell")
+            .id("zalioot-shell")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .relative()

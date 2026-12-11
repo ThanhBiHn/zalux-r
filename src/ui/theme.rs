@@ -1,4 +1,4 @@
-//! Hệ thống giao diện và bảng màu chủ đề cho Zalux (GPUI).
+//! Hệ thống giao diện và bảng màu chủ đề cho Zali (GPUI).
 //!
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
@@ -99,7 +99,7 @@ pub fn hexa(v: u32, a: f32) -> Hsla {
     c.into()
 }
 
-/// Bảng màu toàn cục Zalux (Obsidian Dark & Light).
+/// Bảng màu toàn cục Zali (Obsidian Dark & Light).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
@@ -161,7 +161,7 @@ pub fn dark_palette() -> Palette {
         rail: hex(0x07090f),
         rail_fg: hex(0x8a97ad),
         rail_hover: hexa(0xffffff, 0.07),
-        rail_active: hexa(0x0b7cff, 0.16),
+        rail_active: hexa(0x7048e8, 0.16),
         panel2: hex(0x121826),
         chat_bg: hex(0x080c13),
         surface: hex(0x111622),
@@ -178,15 +178,15 @@ pub fn dark_palette() -> Palette {
         text2: hex(0xbcc7d9),
         muted: hex(0x8a97ad),
         faint: hex(0x6f7c93),
-        accent: hex(0x0b7cff),
-        accent2: hex(0x3f9bff),
-        accent_fg: hex(0x7cb9ff),
-        accent_soft: hexa(0x0b7cff, 0.16),
+        accent: hex(0x7048e8),
+        accent2: hex(0x7851eb),
+        accent_fg: hex(0xbba6ff),
+        accent_soft: hexa(0x7048e8, 0.16),
         accent_ink: hex(0xffffff),
         badge: hex(0xff3b3b),
         green: hex(0x22c55e),
-        mine: hex(0x173e73),
-        mine_border: hexa(0x60a8ff, 0.30),
+        mine: hex(0x3b286a),
+        mine_border: hexa(0xa389ee, 0.30),
         danger: hex(0xf05d67),
         star: hex(0xeab954),
         amber: hex(0xf59e0b),
@@ -200,7 +200,7 @@ pub fn light_palette() -> Palette {
         is_dark: false,
         bg: hex(0xf4f4f2),
         bg2: hex(0xffffff),
-        rail: hex(0x0068ff),
+        rail: hex(0x6238d5),
         rail_fg: hexa(0xffffff, 0.85),
         rail_hover: hexa(0xffffff, 0.16),
         rail_active: hexa(0xffffff, 0.24),
@@ -220,15 +220,15 @@ pub fn light_palette() -> Palette {
         text2: hex(0x374151),
         muted: hex(0x6b7280),
         faint: hex(0x8c95a3),
-        accent: hex(0x0068ff),
-        accent2: hex(0x1877ff),
-        accent_fg: hex(0x005ae0),
-        accent_soft: hexa(0x0068ff, 0.10),
+        accent: hex(0x6238d5),
+        accent2: hex(0x7148df),
+        accent_fg: hex(0x542cb7),
+        accent_soft: hexa(0x6238d5, 0.10),
         accent_ink: hex(0xffffff),
         badge: hex(0xff3b3b),
         green: hex(0x16a34a),
-        mine: hex(0xe5f1ff),
-        mine_border: hexa(0x0068ff, 0.18),
+        mine: hex(0xeee7ff),
+        mine_border: hexa(0x6238d5, 0.18),
         danger: hex(0xd92d20),
         star: hex(0xd97706),
         amber: hex(0xd97706),
@@ -373,9 +373,9 @@ mod tests {
 
     #[test]
     fn hex_and_hexa_preserve_alpha() {
-        let opaque = hex(0x0b7cff);
+        let opaque = hex(0x7048e8);
         assert!((opaque.a - 1.0).abs() < 1e-4);
-        let soft = hexa(0x0b7cff, 0.16);
+        let soft = hexa(0x7048e8, 0.16);
         assert!((soft.a - 0.16).abs() < 1e-4);
     }
 

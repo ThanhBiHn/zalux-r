@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 #[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
+const KEYRING_SERVICE: &str = "io.zali.Zali";
 #[cfg(not(test))]
 const MASTER_KEY_USER: &str = "master_key_v1";
 const HKDF_SALT: &[u8] = b"zalux-r-vault-v1";

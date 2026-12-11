@@ -78,7 +78,7 @@ pub fn position_is_sane(x: i32, y: i32, monitors: &[Rect]) -> bool {
     })
 }
 
-/// 4 câu phản hồi nhanh mặc định khi từ chối cuộc gọi (giống Zalux Studio).
+/// 4 câu phản hồi nhanh mặc định khi từ chối cuộc gọi (giống Zali Studio).
 pub fn default_quick_replies() -> Vec<String> {
     vec![
         "Anh/em đang bận chút, lát gọi lại nhé!".into(),
@@ -88,7 +88,7 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
-/// Tuỳ chọn shell + Thiết lập Zalux — file `shell-settings.json`.
+/// Tuỳ chọn shell + Thiết lập Zali — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
@@ -106,11 +106,11 @@ pub struct ShellSettings {
     pub notifications: bool,
     /// Ẩn nội dung tin nhắn trên thông báo hệ thống (chỉ hiện "Bạn có tin nhắn mới").
     pub notify_hide_preview: bool,
-    /// Hiện thông báo desktop ngay cả khi cửa sổ Zalux đang mở/focus.
+    /// Hiện thông báo desktop ngay cả khi cửa sổ Zali đang mở/focus.
     pub notify_when_focused: bool,
     /// Bấm X thì ẩn xuống tray thay vì thoát (chỉ áp dụng khi tray khả dụng).
     pub minimize_to_tray: bool,
-    /// Tự khởi động Zalux cùng phiên đăng nhập Linux (XDG autostart).
+    /// Tự khởi động Zali cùng phiên đăng nhập Linux (XDG autostart).
     pub autostart: bool,
     /// Tự động kiểm tra bản cập nhật mới từ GitHub Releases ở nền.
     pub auto_check_updates: bool,
@@ -122,13 +122,13 @@ pub struct ShellSettings {
     pub noti_sound: String,
     /// Tên file ringtone trong sounds dir ("" = ringtone mặc định).
     pub ringtone: String,
-    /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đang nhập…".
+    /// Zali Studio · Riêng tư: chặn gửi tín hiệu "Đang nhập…".
     pub hide_typing: bool,
-    /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
+    /// Zali Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
     pub hide_delivered: bool,
-    /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
+    /// Zali Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
     pub hide_seen: bool,
-    /// Zalux Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
+    /// Zali Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
     pub quick_reply_enabled: bool,
     /// Tối đa 5 câu trả lời mẫu.
     pub quick_replies: Vec<String>,
@@ -164,7 +164,7 @@ impl Default for ShellSettings {
             notify_when_focused: false,
             minimize_to_tray: true,
             autostart: false,
-            auto_check_updates: true,
+            auto_check_updates: crate::system::updater::UPDATES_ENABLED,
             cap_60fps: false,
             sound: true,
             noti_sound: String::new(),
@@ -345,7 +345,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
 /// Thư mục dữ liệu app — cùng chỗ `api.rs` đặt session của zalo-app
 /// (`default_data_dir`). Không chứa secret ở lớp này.
 pub fn shell_data_dir() -> PathBuf {
-    zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("zalux-r"))
+    zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("zali"))
 }
 
 pub fn window_state_path(dir: &Path) -> PathBuf {
@@ -420,7 +420,7 @@ fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             {
-                let exists = base.join("autostart").join("zalux-r.desktop").is_file();
+                let exists = base.join("autostart").join("zali.desktop").is_file();
                 if st.autostart != exists {
                     st.autostart = exists;
                 }
@@ -448,7 +448,7 @@ pub fn settings() -> ShellSettings {
         .unwrap_or_default()
 }
 
-/// Đồng bộ file XDG autostart (`~/.config/autostart/zalux-r.desktop`) trên Linux.
+/// Đồng bộ file XDG autostart (`~/.config/autostart/zali.desktop`) trên Linux.
 #[cfg(target_os = "linux")]
 pub fn sync_autostart(enabled: bool) {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -457,7 +457,7 @@ pub fn sync_autostart(enabled: bool) {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
     let Some(cfg_dir) = base else { return };
     let dir = cfg_dir.join("autostart");
-    let path = dir.join("zalux-r.desktop");
+    let path = dir.join("zali.desktop");
     if !enabled {
         let _ = fs::remove_file(&path);
         return;
@@ -465,16 +465,16 @@ pub fn sync_autostart(enabled: bool) {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(str::to_string))
-        .unwrap_or_else(|| "zalux-r".to_string());
+        .unwrap_or_else(|| "zali".to_string());
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Zalux\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Zali\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
     );
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(&path, content);
     }
 }
 
-/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\Zalux` có đang tồn tại không.
+/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\Zali` có đang tồn tại không.
 #[cfg(target_os = "windows")]
 fn query_windows_autostart_enabled() -> Option<bool> {
     use std::os::windows::process::CommandExt as _;
@@ -482,7 +482,7 @@ fn query_windows_autostart_enabled() -> Option<bool> {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let status = std::process::Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", RUN_KEY, "/v", "Zalux"])
+        .args(["query", RUN_KEY, "/v", "Zali"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -509,21 +509,21 @@ pub fn sync_autostart(enabled: bool) {
             return;
         };
         let quoted = format!("\"{}\"", exe.to_string_lossy());
-        cmd.args(["add", RUN_KEY, "/v", "Zalux", "/t", "REG_SZ", "/d", &quoted, "/f"]);
+        cmd.args(["add", RUN_KEY, "/v", "Zali", "/t", "REG_SZ", "/d", &quoted, "/f"]);
     } else {
-        cmd.args(["delete", RUN_KEY, "/v", "Zalux", "/f"]);
+        cmd.args(["delete", RUN_KEY, "/v", "Zali", "/f"]);
     }
     let _ = cmd.status();
 }
 
-/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/io.zalux.ZaluxR.plist`.
+/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/io.zali.Zali.plist`.
 #[cfg(target_os = "macos")]
 pub fn sync_autostart(enabled: bool) {
     let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
     let dir = home.join("Library").join("LaunchAgents");
-    let plist_path = dir.join("io.zalux.ZaluxR.plist");
+    let plist_path = dir.join("io.zali.Zali.plist");
     if !enabled {
         let _ = fs::remove_file(&plist_path);
         return;
@@ -537,7 +537,7 @@ pub fn sync_autostart(enabled: bool) {
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
-  <key>Label</key><string>io.zalux.ZaluxR</string>\n\
+  <key>Label</key><string>io.zali.Zali</string>\n\
   <key>ProgramArguments</key>\n\
   <array><string>{exe_escaped}</string></array>\n\
   <key>RunAtLoad</key><true/>\n\

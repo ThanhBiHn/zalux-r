@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build Linux release packages (.rpm, .deb, .AppImage) for Zalux Rush into dist/
+# Build Linux release packages (.rpm, .deb, .AppImage) for Zali into dist/
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -15,13 +15,13 @@ mkdir -p "$DIST_DIR"
 FORMATS="${*:-rpm deb appimage}"
 
 echo "[zalux-pkg] Building release binary (v${VERSION}, ${ARCH})..."
-cargo build --release --bin zalux-r
-BIN="$ROOT_DIR/target/release/zalux-r"
+cargo build --release --bin zali
+BIN="$ROOT_DIR/target/release/zali"
 
 build_deb() {
   echo "[zalux-pkg] Packaging .deb (${DEB_ARCH})..."
   if command -v cargo-deb >/dev/null 2>&1; then
-    cargo deb --no-build --output "$DIST_DIR/zalux-r_${VERSION}_${DEB_ARCH}.deb"
+    cargo deb --no-build --output "$DIST_DIR/zali_${VERSION}_${DEB_ARCH}.deb"
   elif command -v dpkg-deb >/dev/null 2>&1; then
     local stage="$DIST_DIR/.stage-deb"
     rm -rf "$stage"
@@ -30,12 +30,12 @@ build_deb() {
       "$stage/usr/share/applications" \
       "$stage/usr/share/metainfo" \
       "$stage/usr/share/icons/hicolor/256x256/apps"
-    install -Dm755 "$BIN" "$stage/usr/bin/zalux-r"
-    install -Dm644 packaging/linux/zalux-r.desktop "$stage/usr/share/applications/zalux-r.desktop"
-    install -Dm644 packaging/linux/io.zalux.ZaluxR.metainfo.xml "$stage/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml"
-    install -Dm644 assets/zalux.png "$stage/usr/share/icons/hicolor/256x256/apps/zalux-r.png"
+    install -Dm755 "$BIN" "$stage/usr/bin/zali"
+    install -Dm644 packaging/linux/zali.desktop "$stage/usr/share/applications/zali.desktop"
+    install -Dm644 packaging/linux/io.zali.Zali.metainfo.xml "$stage/usr/share/metainfo/io.zali.Zali.metainfo.xml"
+    install -Dm644 assets/zali.png "$stage/usr/share/icons/hicolor/256x256/apps/zali.png"
     cat > "$stage/DEBIAN/control" <<EOF
-Package: zalux-r
+Package: zali
 Version: ${VERSION}
 Section: net
 Priority: optional
@@ -45,7 +45,7 @@ Depends: libvulkan1, libwayland-client0, libxkbcommon0
 Recommends: ffmpeg
 Description: Native GPU-accelerated Rust desktop client for Zalo (GPUI)
 EOF
-    dpkg-deb --build --root-owner-group "$stage" "$DIST_DIR/zalux-r_${VERSION}_${DEB_ARCH}.deb"
+    dpkg-deb --build --root-owner-group "$stage" "$DIST_DIR/zali_${VERSION}_${DEB_ARCH}.deb"
     rm -rf "$stage"
   else
     echo "[zalux-pkg] SKIP .deb: install cargo-deb or dpkg-deb"
@@ -60,8 +60,8 @@ build_rpm() {
     local top="$DIST_DIR/.rpmbuild"
     rm -rf "$top"
     mkdir -p "$top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-    cat > "$top/SPECS/zalux-r.spec" <<EOF
-Name:           zalux-r
+    cat > "$top/SPECS/zali.spec" <<EOF
+Name:           zali
 Version:        ${VERSION}
 Release:        1%{?dist}
 Summary:        Lightweight native Rust desktop client for Zalo
@@ -71,21 +71,21 @@ Recommends:     ffmpeg-free
 %global debug_package %{nil}
 
 %description
-Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI.
+Zali is a native GPU-accelerated Rust desktop client for Zalo built with GPUI.
 
 %install
-install -Dm755 "$BIN" %{buildroot}/usr/bin/zalux-r
-install -Dm644 "$ROOT_DIR/packaging/linux/zalux-r.desktop" %{buildroot}/usr/share/applications/zalux-r.desktop
-install -Dm644 "$ROOT_DIR/packaging/linux/io.zalux.ZaluxR.metainfo.xml" %{buildroot}/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml
-install -Dm644 "$ROOT_DIR/assets/zalux.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/zalux-r.png
+install -Dm755 "$BIN" %{buildroot}/usr/bin/zali
+install -Dm644 "$ROOT_DIR/packaging/linux/zali.desktop" %{buildroot}/usr/share/applications/zali.desktop
+install -Dm644 "$ROOT_DIR/packaging/linux/io.zali.Zali.metainfo.xml" %{buildroot}/usr/share/metainfo/io.zali.Zali.metainfo.xml
+install -Dm644 "$ROOT_DIR/assets/zali.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/zali.png
 
 %files
-/usr/bin/zalux-r
-/usr/share/applications/zalux-r.desktop
-/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml
-/usr/share/icons/hicolor/256x256/apps/zalux-r.png
+/usr/bin/zali
+/usr/share/applications/zali.desktop
+/usr/share/metainfo/io.zali.Zali.metainfo.xml
+/usr/share/icons/hicolor/256x256/apps/zali.png
 EOF
-    rpmbuild --define "_topdir $top" -bb "$top/SPECS/zalux-r.spec"
+    rpmbuild --define "_topdir $top" -bb "$top/SPECS/zali.spec"
     find "$top/RPMS" -name '*.rpm' -exec cp -f {} "$DIST_DIR/" \;
     rm -rf "$top"
   else
@@ -95,27 +95,27 @@ EOF
 
 build_appimage() {
   echo "[zalux-pkg] Packaging .AppImage (${ARCH})..."
-  local appdir="$DIST_DIR/Zalux.AppDir"
+  local appdir="$DIST_DIR/Zali.AppDir"
   rm -rf "$appdir"
   mkdir -p "$appdir/usr/bin" \
     "$appdir/usr/share/applications" \
     "$appdir/usr/share/metainfo" \
     "$appdir/usr/share/icons/hicolor/256x256/apps"
-  install -Dm755 "$BIN" "$appdir/usr/bin/zalux-r"
-  install -Dm644 packaging/linux/zalux-r.desktop "$appdir/zalux-r.desktop"
-  install -Dm644 packaging/linux/zalux-r.desktop "$appdir/usr/share/applications/zalux-r.desktop"
-  install -Dm644 packaging/linux/io.zalux.ZaluxR.metainfo.xml "$appdir/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml"
-  install -Dm644 assets/zalux.png "$appdir/zalux-r.png"
-  install -Dm644 assets/zalux.png "$appdir/usr/share/icons/hicolor/256x256/apps/zalux-r.png"
+  install -Dm755 "$BIN" "$appdir/usr/bin/zali"
+  install -Dm644 packaging/linux/zali.desktop "$appdir/zali.desktop"
+  install -Dm644 packaging/linux/zali.desktop "$appdir/usr/share/applications/zali.desktop"
+  install -Dm644 packaging/linux/io.zali.Zali.metainfo.xml "$appdir/usr/share/metainfo/io.zali.Zali.metainfo.xml"
+  install -Dm644 assets/zali.png "$appdir/zali.png"
+  install -Dm644 assets/zali.png "$appdir/usr/share/icons/hicolor/256x256/apps/zali.png"
   cat > "$appdir/AppRun" <<'EOF'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/bin/zalux-r" "$@"
+exec "$HERE/usr/bin/zali" "$@"
 EOF
   chmod +x "$appdir/AppRun"
 
   if command -v appimagetool >/dev/null 2>&1; then
-    ARCH="$ARCH" appimagetool "$appdir" "$DIST_DIR/Zalux-${VERSION}-${ARCH}.AppImage"
+    ARCH="$ARCH" appimagetool "$appdir" "$DIST_DIR/Zali-${VERSION}-${ARCH}.AppImage"
     rm -rf "$appdir"
   else
     echo "[zalux-pkg] AppDir staged at $appdir (install appimagetool to finalize .AppImage)"

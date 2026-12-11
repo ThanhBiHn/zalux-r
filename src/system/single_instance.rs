@@ -1,8 +1,8 @@
 //! Cơ chế chống mở trùng ứng dụng (single-instance guard) thuần Rust đa nền tảng:
-//! - **Linux / macOS:** Unix domain socket cục bộ (`<runtime_or_data_dir>/zalux-r.sock`).
+//! - **Linux / macOS:** Unix domain socket cục bộ (`<runtime_or_data_dir>/zali.sock`).
 //!   Instance thứ 2 gửi lệnh `SHOW` rồi thoát êm; instance chính nhận lệnh và nổi cửa sổ chính lên trước.
-//! - **Windows:** Win32 Named Mutex (`Local\ZaluxSingleInstanceMutex`) + auto-reset Named Event
-//!   (`Local\ZaluxShowMainEvent`). Instance thứ 2 báo hiệu Event rồi thoát êm; luồng nền nhẹ ở
+//! - **Windows:** Win32 Named Mutex (`Local\ZaliSingleInstanceMutex`) + auto-reset Named Event
+//!   (`Local\ZaliShowMainEvent`). Instance thứ 2 báo hiệu Event rồi thoát êm; luồng nền nhẹ ở
 //!   instance chính gọi `tray::request_show_main()`.
 //!
 //! Có thể tắt khi test/debug nhiều bản song song bằng `ZALUX_ALLOW_MULTI_INSTANCE=1`.
@@ -45,7 +45,7 @@ impl Drop for InstanceGuard {
 
 /// Thử chiếm quyền instance duy nhất:
 /// - `Some(guard)`: đây là instance chính — giữ `guard` sống đến khi app thoát.
-/// - `None`: đã có một instance Zalux khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
+/// - `None`: đã có một instance Zali khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
 ///   caller nên thoát tiến trình hiện tại với mã 0.
 pub fn acquire_or_activate() -> Option<InstanceGuard> {
     if std::env::var("ZALUX_ALLOW_MULTI_INSTANCE").ok().as_deref() == Some("1")
@@ -80,12 +80,12 @@ fn unix_socket_path() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let p = std::path::PathBuf::from(dir);
         if p.is_dir() {
-            return p.join("zalux-r.sock");
+            return p.join("zali.sock");
         }
     }
     let dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("zalux-r.sock")
+    dir.join("zali.sock")
 }
 
 #[cfg(unix)]
@@ -102,7 +102,7 @@ fn acquire_unix() -> Option<InstanceGuard> {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = stream.write_all(b"SHOW\n");
         let _ = stream.flush();
-        info!("[single-instance] Đã gửi tín hiệu kích hoạt tới tiến trình Zalux đang chạy");
+        info!("[single-instance] Đã gửi tín hiệu kích hoạt tới tiến trình Zali đang chạy");
         return None;
     }
 
@@ -157,8 +157,8 @@ fn acquire_windows() -> Option<InstanceGuard> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let mutex_name = to_wide("Local\\ZaluxSingleInstanceMutex_v1");
-    let event_name = to_wide("Local\\ZaluxShowMainEvent_v1");
+    let mutex_name = to_wide("Local\\ZaliSingleInstanceMutex_v1");
+    let event_name = to_wide("Local\\ZaliShowMainEvent_v1");
 
     let mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
     if mutex.is_null() {
@@ -181,7 +181,7 @@ fn acquire_windows() -> Option<InstanceGuard> {
         unsafe {
             let _ = CloseHandle(mutex);
         }
-        info!("[single-instance] Đã kích hoạt cửa sổ Zalux đang chạy sẵn");
+        info!("[single-instance] Đã kích hoạt cửa sổ Zali đang chạy sẵn");
         return None;
     }
 

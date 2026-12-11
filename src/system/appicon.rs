@@ -9,15 +9,15 @@
 //! Module này khởi tạo định danh ứng dụng ở phạm vi người dùng (idempotent,
 //! không cần quyền quản trị) theo chuẩn XDG Desktop Entry:
 //!
-//! - `$XDG_DATA_HOME/icons/hicolor/256x256/apps/zalux-r.png` — logo app
-//!   (resize từ `assets/zalux.png` nhúng trong binary);
-//! - `$XDG_DATA_HOME/applications/zalux-r.desktop` — entry `StartupWMClass=
-//!   zalux-r`, trùng binary name (WM_CLASS/app_id GTK lấy từ prgname) → cả X11
+//! - `$XDG_DATA_HOME/icons/hicolor/256x256/apps/zali.png` — logo app
+//!   (resize từ `assets/zali.png` nhúng trong binary);
+//! - `$XDG_DATA_HOME/applications/zali.desktop` — entry `StartupWMClass=
+//!   zali`, trùng binary name (WM_CLASS/app_id GTK lấy từ prgname) → cả X11
 //!   (WM_CLASS) lẫn Wayland (app_id) match đúng app.
 //!
 //! Quản lý state:
 //! - file **thiếu** → ghi mới;
-//! - file do Zalux-R ghi (mang dòng marker đầu file) → **ghi lại** (cập nhật
+//! - file do Zali ghi (mang dòng marker đầu file) → **ghi lại** (cập nhật
 //!   `Exec` sau khi đổi chỗ binary);
 //! - file có sẵn **không** mang marker (user/tự cài) → giữ nguyên tuyệt đối.
 //!
@@ -27,9 +27,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Trùng `DESKTOP_ID` của dock_badge — desktop id mà Unity LauncherEntry dùng.
-pub const APP_ID: &str = "zalux-r";
+pub const APP_ID: &str = "zali";
 /// Dòng marker đánh dấu file do module này ghi (được phép ghi lại).
-pub const MANAGED_MARKER: &str = "# Managed by Zalux-R";
+pub const MANAGED_MARKER: &str = "# Managed by Zali";
 /// Cỡ icon cài vào hicolor (GNOME/KDE upscale đẹp, downscale chuẩn).
 pub const ICON_SIZE: u32 = 256;
 /// Env tắt cài đặt identity.
@@ -82,15 +82,15 @@ fn quote_exec(exe: &str) -> String {
 }
 
 /// Nội dung desktop entry. `StartupWMClass` + id trùng binary name
-/// (`zalux-r`) nên WM_CLASS X11 / app_id Wayland (từ prgname GTK) match ngay.
+/// (`zali`) nên WM_CLASS X11 / app_id Wayland (từ prgname GTK) match ngay.
 pub fn desktop_entry(exe: &str) -> String {
     format!(
         "{MANAGED_MARKER} — ghi lại mỗi lần chạy; xoá file này để tắt.\n\
 [Desktop Entry]\n\
 Type=Application\n\
-Name=Zalux\n\
+Name=Zali\n\
 GenericName=Zalo Client\n\
-Comment=Nhắn tin Zalo trên Linux (Zalux-R)\n\
+Comment=Nhắn tin Zalo trên Linux (Zali)\n\
 Exec={}\n\
 Icon={APP_ID}\n\
 Terminal=false\n\
@@ -169,7 +169,7 @@ pub fn ensure_installed() {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| APP_ID.to_string());
-        match install_into(&data_dir, &exe, include_bytes!("../../assets/zalux.png")) {
+        match install_into(&data_dir, &exe, include_bytes!("../../assets/zali.png")) {
             Ok(()) => {
                 let (_, entry) = identity_paths(&data_dir);
                 info!("[shell] appicon: identity sẵn sàng ({})", entry.display());
@@ -198,27 +198,31 @@ mod tests {
 
     #[test]
     fn data_dir_respects_xdg_and_home() {
+        let (xdg, home) = if cfg!(windows) {
+            ("C:/opt/data", "C:/home/u")
+        } else {
+            ("/opt/data", "/home/u")
+        };
+        let fallback = PathBuf::from(home).join(".local/share");
+
         // XDG absolute thắng.
         assert_eq!(
-            data_dir_from(Some("/opt/data"), Some("/home/u")),
-            Some(PathBuf::from("/opt/data"))
+            data_dir_from(Some(xdg), Some(home)),
+            Some(PathBuf::from(xdg))
         );
         // XDG relative → bỏ, rớt về HOME.
         assert_eq!(
-            data_dir_from(Some("relative"), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share"))
+            data_dir_from(Some("relative"), Some(home)),
+            Some(fallback.clone())
         );
         // XDG rỗng → HOME.
         assert_eq!(
-            data_dir_from(Some("   "), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share"))
+            data_dir_from(Some("   "), Some(home)),
+            Some(fallback)
         );
         // Không HOME → None (bỏ qua cài, không panic).
         assert_eq!(data_dir_from(None, None), None);
-        assert_eq!(
-            data_dir_from(Some("/opt/data"), None),
-            Some(PathBuf::from("/opt/data"))
-        );
+        assert_eq!(data_dir_from(Some(xdg), None), Some(PathBuf::from(xdg)));
     }
 
     #[test]
@@ -227,15 +231,15 @@ mod tests {
         let (icon, entry) = identity_paths(&base);
         assert_eq!(
             icon,
-            PathBuf::from("/xdg/icons/hicolor/256x256/apps/zalux-r.png")
+            PathBuf::from("/xdg/icons/hicolor/256x256/apps/zali.png")
         );
-        assert_eq!(entry, PathBuf::from("/xdg/applications/zalux-r.desktop"));
+        assert_eq!(entry, PathBuf::from("/xdg/applications/zali.desktop"));
     }
 
     /// Appicon size: resize PNG nhúng đúng 256×256, PNG hợp lệ, không rỗng.
     #[test]
     fn icon_resizes_to_hicolor_size() {
-        let bytes = resize_png(include_bytes!("../../assets/zalux.png"), ICON_SIZE).unwrap();
+        let bytes = resize_png(include_bytes!("../../assets/zali.png"), ICON_SIZE).unwrap();
         assert!(bytes.len() > 32);
         let img = image::load_from_memory(&bytes).unwrap();
         assert_eq!((img.width(), img.height()), (ICON_SIZE, ICON_SIZE));
@@ -244,19 +248,19 @@ mod tests {
 
     #[test]
     fn desktop_entry_declares_identity() {
-        let text = desktop_entry("/usr/local/bin/zalux-r");
+        let text = desktop_entry("/usr/local/bin/zali");
         assert!(text.starts_with(MANAGED_MARKER), "marker phải là dòng đầu");
         assert!(text.contains("[Desktop Entry]"));
-        assert!(text.contains("Exec=/usr/local/bin/zalux-r"));
-        assert!(text.contains("Icon=zalux-r"));
-        assert!(text.contains("StartupWMClass=zalux-r"));
+        assert!(text.contains("Exec=/usr/local/bin/zali"));
+        assert!(text.contains("Icon=zali"));
+        assert!(text.contains("StartupWMClass=zali"));
         assert!(text.contains("Type=Application"));
         assert!(text.contains("Terminal=false"));
     }
 
     #[test]
     fn exec_with_spaces_is_quoted() {
-        assert_eq!(quote_exec("/opt/my app/zalux-r"), "\"/opt/my app/zalux-r\"");
+        assert_eq!(quote_exec("/opt/my app/zali"), "\"/opt/my app/zali\"");
         assert_eq!(quote_exec("/plain/path"), "/plain/path");
         assert_eq!(quote_exec(""), "\"\"");
     }
@@ -264,22 +268,22 @@ mod tests {
     #[test]
     fn install_creates_both_files_idempotent() {
         let dir = temp_dir("fresh");
-        let png = include_bytes!("../../assets/zalux.png");
-        install_into(&dir, "/bin/zalux-r", png).unwrap();
+        let png = include_bytes!("../../assets/zali.png");
+        install_into(&dir, "/bin/zali", png).unwrap();
         let (icon, entry) = identity_paths(&dir);
         assert!(icon.exists());
         assert!(entry.exists());
         let first = std::fs::read_to_string(&entry).unwrap();
-        assert_eq!(first, desktop_entry("/bin/zalux-r"));
+        assert_eq!(first, desktop_entry("/bin/zali"));
 
         // Chạy lại cùng Exec → file không đổi (idempotent).
-        install_into(&dir, "/bin/zalux-r", png).unwrap();
+        install_into(&dir, "/bin/zali", png).unwrap();
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), first);
 
         // Đổi chỗ binary + file mang marker → ghi lại đúng Exec mới.
-        install_into(&dir, "/new/place/zalux-r", png).unwrap();
+        install_into(&dir, "/new/place/zali", png).unwrap();
         let second = std::fs::read_to_string(&entry).unwrap();
-        assert!(second.contains("Exec=/new/place/zalux-r"));
+        assert!(second.contains("Exec=/new/place/zali"));
         assert!(second.starts_with(MANAGED_MARKER));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -293,8 +297,8 @@ mod tests {
         std::fs::write(&entry, "[Desktop Entry]\nName=Custom\n").unwrap();
         install_into(
             &dir,
-            "/bin/zalux-r",
-            include_bytes!("../../assets/zalux.png"),
+            "/bin/zali",
+            include_bytes!("../../assets/zali.png"),
         )
         .unwrap();
         assert_eq!(
@@ -313,8 +317,8 @@ mod tests {
         std::fs::write(&icon, b"user icon bytes").unwrap();
         install_into(
             &dir,
-            "/bin/zalux-r",
-            include_bytes!("../../assets/zalux.png"),
+            "/bin/zali",
+            include_bytes!("../../assets/zali.png"),
         )
         .unwrap();
         assert_eq!(std::fs::read(&icon).unwrap(), b"user icon bytes");

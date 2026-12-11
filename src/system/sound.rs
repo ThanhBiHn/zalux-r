@@ -1,6 +1,6 @@
-//! Quản lý âm báo tin nhắn và nhạc chuông cuộc gọi cho Zalux:
+//! Quản lý âm báo tin nhắn và nhạc chuông cuộc gọi cho Zali:
 //!
-//! - Thư mục âm thanh người dùng: `$XDG_DATA_HOME/zalux/sounds` (hoặc thư mục dữ liệu OS tương ứng);
+//! - Thư mục âm thanh người dùng: `$XDG_DATA_HOME/zali/sounds` (hoặc thư mục dữ liệu OS tương ứng);
 //! - Cấu hình lựa chọn chuông được lưu đồng bộ vào `shell-settings.json` và `za-setup.json`;
 //! - **Không nhúng asset độc quyền Zalo**: không có file nào trong repo,
 //!   function [`placeholder_wav`] sinh một tiếng "ding" tổng hợp (PCM sine)
@@ -36,7 +36,7 @@ pub fn sounds_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            return p.join("zalux").join("sounds");
+            return p.join("zali").join("sounds");
         }
     }
     #[cfg(target_os = "macos")]
@@ -44,14 +44,14 @@ pub fn sounds_dir() -> PathBuf {
         return dirs_home()
             .join("Library")
             .join("Application Support")
-            .join("zalux")
+            .join("zali")
             .join("sounds");
     }
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| dirs_home().join(".local").join("share"));
-    base.join("zalux").join("sounds")
+    base.join("zali").join("sounds")
 }
 
 /// Thư mục cấu hình người dùng của ứng dụng (hỗ trợ ghi đè qua biến môi trường khi test).
@@ -70,13 +70,7 @@ pub fn call_engine_config_dir() -> PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_home().join(".config"));
-    for name in ["ZaloData", "Zalo", "Zalux"] {
-        let cand = base.join(name);
-        if cand.is_dir() {
-            return cand;
-        }
-    }
-    base.join("ZaloData")
+    base.join("Zali")
 }
 
 fn dirs_home() -> PathBuf {
@@ -119,7 +113,7 @@ pub struct SoundItem {
     pub name: String,
 }
 
-/// Tên hiển thị tiếng Việt tinh gọn cho bộ âm thanh Mixkit đi kèm Zalux Studio.
+/// Tên hiển thị tiếng Việt tinh gọn cho bộ âm thanh Mixkit đi kèm Zali Studio.
 pub fn pretty_sound_name(file: &str, prefix: &str) -> String {
     match file {
         "ringtone-classic.mp3" => "Điện thoại văn phòng".into(),
@@ -523,7 +517,7 @@ pub fn stop_preview() {
     }
 }
 
-/// Nghe thử âm thanh trong Zalux Studio (tự ngắt bản đang phát trước đó).
+/// Nghe thử âm thanh trong Zali Studio (tự ngắt bản đang phát trước đó).
 pub fn play_preview(file: &Path) {
     stop_preview();
     #[cfg(target_os = "windows")]
@@ -637,7 +631,7 @@ pub fn stop_ringtone_loop() {
     }
 }
 
-/// Bộ âm thanh Mixkit (giấy phép Mixkit Free License) đi kèm Zalux Studio.
+/// Bộ âm thanh Mixkit (giấy phép Mixkit Free License) đi kèm Zali Studio.
 const BUNDLED_SOUNDS: &[(&str, &[u8])] = &[
     ("noti-bells.mp3", include_bytes!("../../assets/sounds/noti-bells.mp3")),
     ("noti-bubble.mp3", include_bytes!("../../assets/sounds/noti-bubble.mp3")),
@@ -747,7 +741,7 @@ pub fn prepare(dir: &Path) {
 }
 
 pub const PLACEHOLDER_README: &str = "\
-Zalux sounds
+Zali sounds
 ============
 Thả các file âm thanh vào thư mục này (tên không dấu cách đặc biệt, chỉ
 a-z 0-9 . _ - space, tối đa 128 ký tự):

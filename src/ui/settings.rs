@@ -1,4 +1,4 @@
-//! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
+//! Hộp thoại Thiết lập Zali trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
 use std::path::PathBuf;
@@ -1387,8 +1387,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Vẫn bắn thông báo khi Zalux đang hiện phía trước",
-                    "Send alerts even when Zalux is in foreground",
+                    "Vẫn bắn thông báo khi Zali đang hiện phía trước",
+                    "Send alerts even when Zali is in foreground",
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
@@ -1723,8 +1723,8 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn này chỉ áp dụng cho Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "These shields apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn này chỉ áp dụng cho Zali trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "These shields apply locally inside Zali on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
@@ -2804,7 +2804,7 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
-                                            .child("Zalux"),
+                                            .child("Zali"),
                                     )
                                     .child(pill_badge(
                                         format!(
@@ -2839,10 +2839,19 @@ impl SettingsModalView {
                                     .text_size(px(12.0))
                                     .text_color(status_color)
                                     .whitespace_normal()
-                                    .child(status_text),
+                                    .child(if updater::UPDATES_ENABLED {
+                                        status_text
+                                    } else {
+                                        t(
+                                            lang,
+                                            "Kênh cập nhật Zali chưa mở",
+                                            "The Zali update channel is unavailable",
+                                        )
+                                        .to_string()
+                                    }),
                             ),
                     )
-                    .child(action_el),
+                    .when(updater::UPDATES_ENABLED, |d| d.child(action_el)),
             );
 
         if let Some(ratio) = progress_ratio {
@@ -2902,48 +2911,47 @@ impl SettingsModalView {
             .to_string()
         };
         let _ = release_url_opt;
-        version_card = version_card.child(
-            div()
-                .id("set-sys-release-preview-row")
-                .w_full()
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(pal.line_soft)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .cursor_pointer()
-                .on_click(on_open_notes_row)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(11.5))
-                        .text_color(pal.muted)
-                        .whitespace_normal()
-                        .child(preview_summary),
-                )
-                .child(
-                    div()
-                        .id("set-sys-release-notes")
-                        .px(px(9.0))
-                        .py(px(4.5))
-                        .rounded(px(7.0))
-                        .bg(pal.accent_soft)
-                        .border_1()
-                        .border_color(hexa(0x3f9bff, 0.28))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.accent_fg)
-                        .whitespace_nowrap()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .hover(move |s| s.opacity(0.9))
-                        .on_click(on_open_notes)
-                        .child(t(lang, "Xem Release Notes", "Release Notes")),
-                ),
-        );
+        let release_notes = div()
+            .id("set-sys-release-preview-row")
+            .w_full()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(pal.line_soft)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .on_click(on_open_notes_row)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .whitespace_normal()
+                    .child(preview_summary),
+            )
+            .child(
+                div()
+                    .id("set-sys-release-notes")
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(7.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(hexa(0x3f9bff, 0.28))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent_fg)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(0.9))
+                    .on_click(on_open_notes)
+                    .child(t(lang, "Xem Release Notes", "Release Notes")),
+            );
+        version_card = version_card.when(updater::UPDATES_ENABLED, |card| card.child(release_notes));
 
         let st_auto = self.store.clone();
         let st_upd = self.store.clone();
@@ -2969,8 +2977,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Tự mở Zalux khi bạn đăng nhập máy tính",
-                    "Launch Zalux automatically when you sign in",
+                    "Tự mở Zali khi bạn đăng nhập máy tính",
+                    "Launch Zali automatically when you sign in",
                 ),
                 cfg.autostart,
                 false,
@@ -2991,7 +2999,7 @@ impl SettingsModalView {
                 t(
                     lang,
                     "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
-                    "Turn off to quit Zalux completely when closing the window",
+                    "Turn off to quit Zali completely when closing the window",
                 ),
                 cfg.minimize_to_tray,
                 false,
@@ -3006,34 +3014,36 @@ impl SettingsModalView {
                     );
                 },
             ))
-            .child(grouped_toggle_row(
-                "set-sys-autocheck",
-                IconKind::RotateCw,
-                t(
-                    lang,
-                    "Tự động kiểm tra cập nhật",
-                    "Check for updates automatically",
-                ),
-                t(
-                    lang,
-                    "Kiểm tra phiên bản mới ở nền từ GitHub Releases",
-                    "Silently check for new releases in the background",
-                ),
-                cfg.auto_check_updates,
-                false,
-                true,
-                pal,
-                move |v, window, cx| {
-                    apply_shell_patch(
-                        &st_upd,
-                        json!({ "auto_check_updates": v }),
-                        Some(window),
-                        cx,
-                    );
-                },
-            ));
+            .when(updater::UPDATES_ENABLED, |card| {
+                card.child(grouped_toggle_row(
+                    "set-sys-autocheck",
+                    IconKind::RotateCw,
+                    t(
+                        lang,
+                        "Tự động kiểm tra cập nhật",
+                        "Check for updates automatically",
+                    ),
+                    t(
+                        lang,
+                        "Kiểm tra phiên bản mới ở nền từ GitHub Releases",
+                        "Silently check for new releases in the background",
+                    ),
+                    cfg.auto_check_updates,
+                    false,
+                    true,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_upd,
+                            json!({ "auto_check_updates": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                ))
+            });
 
-        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zalux thừa)
+        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zali thừa)
         let shortcuts_card = div()
             .w_full()
             .p(px(10.0))
@@ -3099,7 +3109,7 @@ impl SettingsModalView {
                     .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
                     .child(footer_link(
                         "set-sys-link-rel",
-                        t(lang, "Ghi chú phát hành", "Release notes"),
+                        t(lang, "Bản phát hành Zalux", "Zalux releases"),
                         updater::RELEASES_URL,
                         pal,
                     ))
@@ -3118,8 +3128,8 @@ impl SettingsModalView {
                     .text_center()
                     .child(t(
                         lang,
-                        "Zalux là dự án độc lập, không liên kết với VNG / Zalo.",
-                        "Zalux is an independent project, not affiliated with VNG / Zalo.",
+                        "Zali là dự án độc lập, không liên kết với VNG / Zalo.",
+                        "Zali is an independent project, not affiliated with VNG / Zalo.",
                     )),
             );
 
@@ -3770,7 +3780,7 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
+                            .child(t(lang, "Thiết lập Zali", "Zali Settings")),
                     ),
             )
             .child(

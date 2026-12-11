@@ -621,15 +621,6 @@ fn new_keypair() -> Result<Keypair, String> {
     zp.keypair().map_err(|e| e.to_string())
 }
 
-fn device_name() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("USER").ok())
-        .unwrap_or_else(|| "Zalux".into())
-}
-
 async fn friend_info_map(core: &AppCore) -> HashMap<String, Friend> {
     let mut out = HashMap::new();
     let Ok(arr) = core.fetch_friends_raw(false).await else {
@@ -942,7 +933,7 @@ async fn start_with_mode(
         &sync_id,
         &ek.public_key,
         &ik.public_key,
-        &device_name(),
+        zalo_core::DESKTOP_DEVICE_NAME,
         "conversation",
         0,
         &[core_sync::SyncQuery {
@@ -1038,7 +1029,7 @@ fn try_retry_sync_type_zero(core: &AppCore, reason: &str) -> bool {
         &new_sid,
         &new_ek.public_key,
         &ik.public_key,
-        &device_name(),
+        zalo_core::DESKTOP_DEVICE_NAME,
         "conversation",
         0,
         &[core_sync::SyncQuery {
@@ -2625,7 +2616,7 @@ async fn dispatch_pending_message_chunks(
             &sync_id,
             &ek.public_key,
             &ik.public_key,
-            &device_name(),
+            zalo_core::DESKTOP_DEVICE_NAME,
             FIRST_CHUNK_PRIORITY,
             raw_queries.clone(),
             ussidx,

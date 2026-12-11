@@ -53,7 +53,7 @@ fn hostname() -> String {
             }
         }
     }
-    "Zalux".to_string()
+    crate::DESKTOP_DEVICE_NAME.to_string()
 }
 
 fn json_uid_string(v: Option<&serde_json::Value>) -> Option<String> {

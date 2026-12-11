@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 
 use crate::system::window_state;
 
+// Zali needs a dedicated release channel before enabling the updater.
+pub const UPDATES_ENABLED: bool = false;
 pub const GITHUB_REPO: &str = "todo-laterx/zalux-r";
 pub const GITHUB_URL: &str = "https://github.com/todo-laterx/zalux-r";
 pub const RELEASES_URL: &str = "https://github.com/todo-laterx/zalux-r/releases";

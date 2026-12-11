@@ -12,5 +12,8 @@ pub mod utils;
 pub mod webqr;
 pub mod ws;
 
+/// Display name sent to Zalo for this desktop client.
+pub const DESKTOP_DEVICE_NAME: &str = "Zali";
+
 pub use context::{create_context, Context};
 pub use error::{Result, ZaloApiError};

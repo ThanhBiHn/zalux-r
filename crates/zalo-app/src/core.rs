@@ -1,9 +1,9 @@
 //! `AppCore` — trạng thái trung tâm của phiên làm việc Zalux.
 //!
 //! Bố cục thư mục dữ liệu:
-//! - `$XDG_DATA_HOME/me.zalo.lite.unofficial` (hoặc thư mục dữ liệu ứng dụng theo hệ điều hành)
+//! - `$XDG_DATA_HOME/io.zali.Zali` (hoặc thư mục dữ liệu ứng dụng theo hệ điều hành)
 //! - `zalo-lite.db` (SQLCipher cục bộ), `session.json` (siêu dữ liệu phiên đã mã hoá Envelope)
-//! - Secret Service: service `me.zalo.lite.unofficial`, user `session`
+//! - Secret Service: service `io.zali.Zali`, user `session`
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -654,7 +654,7 @@ pub(crate) fn old_message_cmd(is_group: bool) -> u16 {
     if is_group { 511 } else { 510 }
 }
 
-/// `$XDG_DATA_HOME/me.zalo.lite.unofficial` hoặc `$HOME/.local/share/...`.
+/// `$XDG_DATA_HOME/io.zali.Zali` hoặc `$HOME/.local/share/...`.
 /// Tách hàm thuần để test không cần đụng biến môi trường.
 pub fn data_dir_from(
     xdg_data_home: Option<PathBuf>,
@@ -667,7 +667,7 @@ pub fn data_dir_from(
                 .map(|h| h.join(".local").join("share"))
         })
         .ok_or_else(|| "không xác định được XDG_DATA_HOME/HOME".to_string())?;
-    Ok(base.join("me.zalo.lite.unofficial"))
+    Ok(base.join("io.zali.Zali"))
 }
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
@@ -678,7 +678,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            return Ok(p.join("me.zalo.lite.unofficial"));
+            return Ok(p.join("io.zali.Zali"));
         }
         if let Some(h) = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -687,7 +687,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
             return Ok(h
                 .join("AppData")
                 .join("Roaming")
-                .join("me.zalo.lite.unofficial"));
+                .join("io.zali.Zali"));
         }
     }
     #[cfg(target_os = "macos")]
@@ -699,7 +699,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
             return Ok(h
                 .join("Library")
                 .join("Application Support")
-                .join("me.zalo.lite.unofficial"));
+                .join("io.zali.Zali"));
         }
     }
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
@@ -718,7 +718,7 @@ mod tests {
             Some(PathBuf::from("/home/u")),
         )
         .unwrap();
-        assert_eq!(p, PathBuf::from("/tmp/xdg/me.zalo.lite.unofficial"));
+        assert_eq!(p, PathBuf::from("/tmp/xdg/io.zali.Zali"));
     }
 
     #[test]
@@ -726,7 +726,7 @@ mod tests {
         let p = data_dir_from(None, Some(PathBuf::from("/home/u"))).unwrap();
         assert_eq!(
             p,
-            PathBuf::from("/home/u/.local/share/me.zalo.lite.unofficial")
+            PathBuf::from("/home/u/.local/share/io.zali.Zali")
         );
     }
 

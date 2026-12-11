@@ -1,5 +1,5 @@
 //! Khung hội thoại trung tâm (`ChatPaneView`) thuần GPUI:
-//! - Màn hình trống (logo Zalux + lời chào song ngữ) khi chưa chọn hội thoại.
+//! - Màn hình trống (logo Zali + lời chào song ngữ) khi chưa chọn hội thoại.
 //! - Header hội thoại: avatar + tên + trạng thái (online / last seen / đang nhập / sĩ số nhóm),
 //!   nút Gọi thoại, Gọi video, Tìm trong hội thoại, Bật/tắt Panel Thông tin, Menu hội thoại (`⋮`).
 //! - Thanh tìm kiếm trong hội thoại (`chat_search_open`) với `gpui_component::input::Input`,

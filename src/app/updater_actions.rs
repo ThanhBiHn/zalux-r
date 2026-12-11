@@ -11,6 +11,9 @@ use crate::system::updater::{self, CheckOutcome, UpdatePhase};
 /// Khởi chạy kiểm tra cập nhật nền sau khi mở app (trễ 12 giây để không chặn khởi động)
 /// và lặp lại định kỳ mỗi 8 giờ nếu `auto_check_updates` đang bật.
 pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
+    if !updater::UPDATES_ENABLED {
+        return;
+    }
     spawn_bg(async {
         updater::cleanup_stale_update_files();
     });
@@ -47,6 +50,9 @@ pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
 
 /// Kiểm tra bản cập nhật mới từ GitHub Releases (`manual = true` khi người dùng bấm nút).
 pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App) {
+    if !updater::UPDATES_ENABLED {
+        return;
+    }
     if store.read(cx).update_state.is_busy() {
         return;
     }
@@ -108,6 +114,9 @@ pub fn check_for_updates_now(store: Entity<AppStore>, manual: bool, cx: &mut App
 /// Tải lịch sử các bản phát hành từ GitHub Releases trên luồng nền (Tokio)
 /// để xem Release Notes dạng diff ngay trong ứng dụng.
 pub fn load_releases_history(store: Entity<AppStore>, force: bool, cx: &mut App) {
+    if !updater::UPDATES_ENABLED {
+        return;
+    }
     {
         let s = store.read(cx);
         if s.update_state.releases_loading {
@@ -228,7 +237,7 @@ pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
                             staged_path,
                         };
                         let msg = if lang.is_en() {
-                            format!("Zalux v{ver} is ready — restart to apply")
+                            format!("Zali v{ver} is ready — restart to apply")
                         } else {
                             format!("Đã tải xong v{ver} — bấm Khởi động lại để cập nhật")
                         };
@@ -254,7 +263,7 @@ pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Áp dụng gói đã tải (atomic swap) và khởi động lại Zalux.
+/// Áp dụng gói đã tải (atomic swap) và khởi động lại Zali.
 pub fn apply_staged_update_and_restart(store: Entity<AppStore>, cx: &mut App) {
     let (release, staged_path, install_kind) = {
         let s = store.read(cx);
