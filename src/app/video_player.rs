@@ -399,28 +399,7 @@ impl Drop for VideoPlayer {
 }
 
 fn resolve_media_bin(name: &str) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    let file_name = if name.to_ascii_lowercase().ends_with(".exe") {
-        name.to_string()
-    } else {
-        format!("{name}.exe")
-    };
-    #[cfg(not(target_os = "windows"))]
-    let file_name = name.to_string();
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(&file_name);
-            if sibling.is_file() {
-                return sibling;
-            }
-            let in_bin = dir.join("bin").join(&file_name);
-            if in_bin.is_file() {
-                return in_bin;
-            }
-        }
-    }
-    PathBuf::from(name)
+    zalo_app::resolve_media_tool(name)
 }
 
 fn configure_hidden_command(cmd: &mut Command) {

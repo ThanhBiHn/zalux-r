@@ -173,15 +173,48 @@ jobs:
         run: |
           cargo test --release --bin zalux-r -- --skip live
           cargo test --release -p zalo-media --lib
+      - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
+        shell: pwsh
+        run: |
+          $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+          $expectedSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-essentials.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-extract"
+
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath -UseBasicParsing
+          $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "FFmpeg SHA-256 mismatch! expected=$expectedSha256 actual=$actualSha256"
+          }
+
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          $ffmpegLic = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE" | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "ffmpeg.exe or ffprobe.exe not found inside FFmpeg archive"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null
+          Copy-Item $ffmpegExe.FullName dist/zalux-r-windows-x64/bin/ffmpeg.exe -Force
+          Copy-Item $ffprobeExe.FullName dist/zalux-r-windows-x64/bin/ffprobe.exe -Force
+          if ($ffmpegLic) {
+            Copy-Item $ffmpegLic.FullName dist/zalux-r-windows-x64/bin/FFMPEG-LICENSE.txt -Force
+          }
       - name: Package Windows Installer (Zalux-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
-          New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64 | Out-Null
-          Copy-Item target/release/zalux-r.exe dist/zalux-r-windows-x64/zalux-r.exe
-          Copy-Item assets/zalux.ico dist/zalux-r-windows-x64/zalux.ico
-          Copy-Item assets/zalux.png dist/zalux-r-windows-x64/zalux.png
+          New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null
+          if (-not (Test-Path "dist/zalux-r-windows-x64/bin/ffmpeg.exe") -or -not (Test-Path "dist/zalux-r-windows-x64/bin/ffprobe.exe")) {
+            throw "Bundled Windows bin/ffmpeg.exe or bin/ffprobe.exe is missing"
+          }
+          Copy-Item target/release/zalux-r.exe dist/zalux-r-windows-x64/zalux-r.exe -Force
+          Copy-Item assets/zalux.ico dist/zalux-r-windows-x64/zalux.ico -Force
+          Copy-Item assets/zalux.png dist/zalux-r-windows-x64/zalux.png -Force
           Compress-Archive -Path dist/zalux-r-windows-x64/* -DestinationPath dist/zalux-r-windows-x64.zip -Force
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\zalux.iss"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

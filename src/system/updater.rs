@@ -922,10 +922,58 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
 const WINDOWS_EXPAND_ARCHIVE_CMD: &str =
     "Expand-Archive -LiteralPath $env:ZALUX_UPDATE_ZIP -DestinationPath $env:ZALUX_UPDATE_DEST -Force";
 
+/// Đồng bộ các tài nguyên đi kèm gói Windows (`bin/ffmpeg.exe`, `bin/ffprobe.exe`,
+/// `bin/FFMPEG-LICENSE.txt`, `zalux.png`, `zalux.ico`) từ thư mục giải nén sang thư mục cài đặt.
+///
+/// Cho phép người dùng đang ở bản cũ (vd `v1.0.1`) tự cập nhật bằng `.zip` nhận luôn bộ giải mã
+/// video `bin/ffmpeg.exe` + `bin/ffprobe.exe` mà không cần cài lại `Setup.exe`.
+#[allow(dead_code)]
+fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(), String> {
+    let src_bin = extract_dir.join("bin");
+    if src_bin.is_dir() {
+        let dst_bin = install_dir.join("bin");
+        fs::create_dir_all(&dst_bin)
+            .map_err(|e| format!("Không tạo được thư mục bin cho bộ giải mã video: {e}"))?;
+        for name in ["ffmpeg.exe", "ffprobe.exe", "FFMPEG-LICENSE.txt"] {
+            let src = src_bin.join(name);
+            if !src.is_file() {
+                continue;
+            }
+            let dst = dst_bin.join(name);
+            let tmp = append_suffix(&dst, ".zalux-update.tmp");
+            let _ = fs::remove_file(&tmp);
+            if let Err(e) = fs::copy(&src, &tmp) {
+                let _ = fs::remove_file(&tmp);
+                if dst.is_file() {
+                    continue;
+                }
+                return Err(format!("Không thể chép {name}: {e}"));
+            }
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                // Nếu `ffmpeg.exe` cũ đang bận chạy nhưng đã tồn tại trên đĩa, giữ nguyên bản cũ
+                // thay vì làm hỏng lượt cập nhật chính `zalux-r.exe`.
+                if dst.is_file() {
+                    continue;
+                }
+                return Err(format!("Không thể cài đặt {name}: {e}"));
+            }
+        }
+    }
+    for asset in ["zalux.png", "zalux.ico"] {
+        let src = extract_dir.join(asset);
+        let dst = install_dir.join(asset);
+        if src.is_file() && !dst.is_file() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn extract_windows_exe_from_zip(
     zip_path: &Path,
-    _parent: &Path,
+    parent: &Path,
     out_exe: &Path,
 ) -> Result<(), String> {
     let extract_dir = updates_cache_dir().join("win-extract");
@@ -966,6 +1014,9 @@ fn extract_windows_exe_from_zip(
         return Err("Không tìm thấy zalux-r.exe trong gói cập nhật".into());
     };
     fs::copy(&exe, out_exe).map_err(|e| format!("Không thể chép tệp thực thi mới: {e}"))?;
+    if let Err(err) = sync_windows_bundle_dir(&extract_dir, parent) {
+        tracing::warn!("[updater] Không đồng bộ được bin/ffmpeg khi cập nhật: {err}");
+    }
     let _ = fs::remove_dir_all(&extract_dir);
     Ok(())
 }
@@ -1164,5 +1215,41 @@ mod tests {
         assert_eq!(diff[0].version, "1.2.0");
         assert_eq!(diff[1].version, "1.1.0");
         assert_eq!(format_release_date("2026-12-10T08:00:00Z"), "10/12/2026");
+    }
+
+    #[test]
+    fn sync_windows_bundle_dir_copies_ffmpeg_tools_and_missing_assets() {
+        let base = std::env::temp_dir().join(format!(
+            "zalux-updater-bundle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let extract = base.join("extract");
+        let install = base.join("install");
+        fs::create_dir_all(extract.join("bin")).unwrap();
+        fs::create_dir_all(&install).unwrap();
+
+        fs::write(extract.join("bin/ffmpeg.exe"), b"fake-ffmpeg").unwrap();
+        fs::write(extract.join("bin/ffprobe.exe"), b"fake-ffprobe").unwrap();
+        fs::write(extract.join("bin/FFMPEG-LICENSE.txt"), b"GPL-3.0").unwrap();
+        fs::write(extract.join("zalux.png"), b"png-bytes").unwrap();
+
+        sync_windows_bundle_dir(&extract, &install).unwrap();
+
+        assert_eq!(
+            fs::read(install.join("bin/ffmpeg.exe")).unwrap(),
+            b"fake-ffmpeg"
+        );
+        assert_eq!(
+            fs::read(install.join("bin/ffprobe.exe")).unwrap(),
+            b"fake-ffprobe"
+        );
+        assert_eq!(
+            fs::read(install.join("bin/FFMPEG-LICENSE.txt")).unwrap(),
+            b"GPL-3.0"
+        );
+        assert_eq!(fs::read(install.join("zalux.png")).unwrap(), b"png-bytes");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

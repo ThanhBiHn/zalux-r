@@ -42,6 +42,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\target\release\zalux-r.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zalux.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zalux.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\zalux-r-windows-x64\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\..\dist\zalux-r-windows-x64\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\..\dist\zalux-r-windows-x64\bin\FFMPEG-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "me.zalux.desktop"

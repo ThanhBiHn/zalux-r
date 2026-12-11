@@ -24,6 +24,7 @@ pub mod vault;
 pub mod video_decode;
 
 pub use core::{default_data_dir, data_dir_from, AppCore, EventTx};
+pub use zalo_media::video::resolve_media_tool;
 
 /// Thông báo chung cho các module chưa port ở G0.
 pub const NOT_SUPPORTED_G0: &str = "chưa hỗ trợ G0";
