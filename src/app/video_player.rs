@@ -108,12 +108,74 @@ pub struct VideoTickState {
     pub has_error: bool,
 }
 
+type ChildSlot = Arc<Mutex<Option<std::process::Child>>>;
+type ActiveChildren = Arc<Mutex<Vec<ChildSlot>>>;
+
+fn register_child(active: &ActiveChildren, child: std::process::Child) -> ChildSlot {
+    let slot = Arc::new(Mutex::new(Some(child)));
+    if let Ok(mut list) = active.lock() {
+        list.retain(|s| s.lock().map(|g| g.is_some()).unwrap_or(false));
+        list.push(Arc::clone(&slot));
+    }
+    slot
+}
+
+fn kill_all_children(active: &ActiveChildren) {
+    let slots: Vec<ChildSlot> = match active.lock() {
+        Ok(mut list) => std::mem::take(&mut *list),
+        Err(_) => return,
+    };
+    for slot in slots {
+        if let Ok(mut g) = slot.lock() {
+            if let Some(child) = g.as_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
+}
+
+fn reap_child_slot(slot: &ChildSlot) {
+    let child = slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Ghi khung hình mới vào `SharedState` chỉ khi `gen_ref == my_gen` ngay bên trong khoá mutex,
+/// triệt tiêu hoàn toàn race condition ghi ngược 3.7 MB `RenderImage` sau khi `stop()` đã dọn.
+fn try_commit_frame(
+    shared_ref: &Mutex<SharedState>,
+    gen_ref: &AtomicU64,
+    my_gen: u64,
+    render_img: Arc<RenderImage>,
+    pos: f64,
+    duration: f64,
+) -> bool {
+    if let Ok(mut s) = shared_ref.lock() {
+        if gen_ref.load(Ordering::SeqCst) != my_gen {
+            return false;
+        }
+        replace_frame(&mut s.frame, Some(render_img));
+        s.frame_seq = s.frame_seq.wrapping_add(1);
+        s.position = if duration > 0.0 {
+            pos.min(duration)
+        } else {
+            pos
+        };
+        s.loading = false;
+        return true;
+    }
+    false
+}
+
 /// Bộ điều khiển phát video trực tiếp (1 phiên phát hoạt động tại một thời điểm).
 pub struct VideoPlayer {
     gen: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedState>>,
+    active_children: ActiveChildren,
     current_path: Option<PathBuf>,
     current_probe: Option<VideoProbe>,
 }
@@ -131,6 +193,7 @@ impl VideoPlayer {
             playing: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
             shared: Arc::new(Mutex::new(SharedState::default())),
+            active_children: Arc::new(Mutex::new(Vec::new())),
             current_path: None,
             current_probe: None,
         }
@@ -197,10 +260,11 @@ impl VideoPlayer {
         }
     }
 
-    /// Dừng hẳn phiên phát hiện tại, giải phóng GPU texture khung hình cũ và huỷ tiến trình giải mã nền.
+    /// Dừng hẳn phiên phát hiện tại, giải phóng GPU texture khung hình cũ và huỷ tức thì tiến trình `ffmpeg` nền.
     pub fn stop(&mut self) {
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.playing.store(false, Ordering::SeqCst);
+        kill_all_children(&self.active_children);
         self.current_path = None;
         self.current_probe = None;
         if let Ok(mut s) = self.shared.lock() {
@@ -257,6 +321,7 @@ impl VideoPlayer {
 
     fn start_pipeline(&mut self, path: PathBuf, probe: VideoProbe, start_sec: f64) {
         let my_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        kill_all_children(&self.active_children);
         self.playing.store(true, Ordering::SeqCst);
 
         // Tính kích thước giải mã chẵn, giới hạn cả 2 chiều lẫn tổng điểm ảnh (≤ ~720p) để vừa sắc nét vừa nhẹ CPU/GPU.
@@ -278,6 +343,7 @@ impl VideoPlayer {
             let gen_ref = Arc::clone(&self.gen);
             let playing_ref = Arc::clone(&self.playing);
             let shared_ref = Arc::clone(&self.shared);
+            let children_ref = Arc::clone(&self.active_children);
             let path_v = path.clone();
 
             std::thread::Builder::new()
@@ -294,6 +360,7 @@ impl VideoPlayer {
                         gen_ref,
                         playing_ref,
                         shared_ref,
+                        children_ref,
                     );
                 })
                 .ok();
@@ -304,6 +371,7 @@ impl VideoPlayer {
             let gen_ref = Arc::clone(&self.gen);
             let playing_ref = Arc::clone(&self.playing);
             let muted_ref = Arc::clone(&self.muted);
+            let children_ref = Arc::clone(&self.active_children);
             let path_a = path;
 
             std::thread::Builder::new()
@@ -316,6 +384,7 @@ impl VideoPlayer {
                         gen_ref,
                         playing_ref,
                         muted_ref,
+                        children_ref,
                     );
                 })
                 .ok();
@@ -542,6 +611,7 @@ fn run_video_decode_loop(
     gen_ref: Arc<AtomicU64>,
     playing_ref: Arc<AtomicBool>,
     shared_ref: Arc<Mutex<SharedState>>,
+    active_children: ActiveChildren,
 ) {
     if gen_ref.load(Ordering::SeqCst) != my_gen {
         return;
@@ -549,9 +619,9 @@ fn run_video_decode_loop(
     let mut child = match spawn_ffmpeg_video(&path, width, height, fps, start_sec) {
         Ok(c) => c,
         Err(e) => {
-            if gen_ref.load(Ordering::SeqCst) == my_gen {
-                playing_ref.store(false, Ordering::SeqCst);
-                if let Ok(mut s) = shared_ref.lock() {
+            if let Ok(mut s) = shared_ref.lock() {
+                if gen_ref.load(Ordering::SeqCst) == my_gen {
+                    playing_ref.store(false, Ordering::SeqCst);
                     s.loading = false;
                     s.error = Some(format!(
                         "Không tìm thấy ffmpeg (cài ffmpeg vào PATH hoặc đặt cạnh zalux-r): {e}"
@@ -567,6 +637,11 @@ fn run_video_decode_loop(
         let _ = child.wait();
         return;
     };
+    let child_slot = register_child(&active_children, child);
+    if gen_ref.load(Ordering::SeqCst) != my_gen {
+        reap_child_slot(&child_slot);
+        return;
+    }
 
     let frame_bytes = (width as usize) * (height as usize) * 4;
     let frame_period = Duration::from_secs_f64(1.0 / fps.max(1.0));
@@ -595,9 +670,9 @@ fn run_video_decode_loop(
 
         if stdout.read_exact(&mut scratch).is_err() {
             // Hết video (EOF)
-            if gen_ref.load(Ordering::SeqCst) == my_gen {
-                playing_ref.store(false, Ordering::SeqCst);
-                if let Ok(mut s) = shared_ref.lock() {
+            if let Ok(mut s) = shared_ref.lock() {
+                if gen_ref.load(Ordering::SeqCst) == my_gen {
+                    playing_ref.store(false, Ordering::SeqCst);
                     s.loading = false;
                     s.ended = true;
                     if duration > 0.0 {
@@ -642,15 +717,8 @@ fn run_video_decode_loop(
                 frames.push(Frame::new(rgba));
                 let render_img = Arc::new(RenderImage::new(frames));
                 let pos = start_sec + (frame_idx as f64 / fps.max(1.0));
-                if let Ok(mut s) = shared_ref.lock() {
-                    replace_frame(&mut s.frame, Some(render_img));
-                    s.frame_seq = s.frame_seq.wrapping_add(1);
-                    s.position = if duration > 0.0 {
-                        pos.min(duration)
-                    } else {
-                        pos
-                    };
-                    s.loading = false;
+                if !try_commit_frame(&shared_ref, &gen_ref, my_gen, render_img, pos, duration) {
+                    break;
                 }
             }
         }
@@ -658,8 +726,8 @@ fn run_video_decode_loop(
         frame_idx = frame_idx.saturating_add(1);
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(scratch);
+    reap_child_slot(&child_slot);
 }
 
 fn run_audio_decode_loop(
@@ -669,6 +737,7 @@ fn run_audio_decode_loop(
     gen_ref: Arc<AtomicU64>,
     playing_ref: Arc<AtomicBool>,
     muted_ref: Arc<AtomicBool>,
+    active_children: ActiveChildren,
 ) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
@@ -757,6 +826,12 @@ fn run_audio_decode_loop(
         let _ = child.wait();
         return;
     };
+    let child_slot = register_child(&active_children, child);
+    if gen_ref.load(Ordering::SeqCst) != my_gen {
+        reap_child_slot(&child_slot);
+        drop(stream);
+        return;
+    }
 
     let mut raw = [0u8; 4096];
     loop {
@@ -799,8 +874,7 @@ fn run_audio_decode_loop(
         std::thread::sleep(Duration::from_millis(16));
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    reap_child_slot(&child_slot);
     drop(stream);
 }
 
@@ -851,5 +925,17 @@ mod tests {
         replace_frame(&mut slot, None);
         let after = crate::app::media_cache::pending_drop_count();
         assert!(after >= before + 2);
+    }
+
+    #[test]
+    fn try_commit_frame_rejects_stale_generation_after_stop() {
+        let shared = Mutex::new(SharedState::default());
+        let gen = AtomicU64::new(2);
+        let rgba = RgbaImage::from_raw(16, 16, vec![0u8; 16 * 16 * 4]).unwrap();
+        let mut frames = SmallVec::<[Frame; 1]>::new();
+        frames.push(Frame::new(rgba));
+        let img = Arc::new(RenderImage::new(frames));
+        assert!(!try_commit_frame(&shared, &gen, 1, img, 1.0, 10.0));
+        assert!(shared.lock().unwrap().frame.is_none());
     }
 }

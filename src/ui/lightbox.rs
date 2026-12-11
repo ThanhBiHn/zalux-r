@@ -115,6 +115,8 @@ pub struct LightboxView {
     video_url: String,
     video_tick_running: bool,
     video_fullscreen: bool,
+    close_reclaim_seq: u64,
+    cached_matched_msg_idx: Option<(String, Option<usize>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -137,12 +139,13 @@ impl LightboxView {
                 this.pan_y = 0.0;
                 this.pan_drag = None;
                 this.last_slide_key.clear();
+                this.cached_matched_msg_idx = None;
                 this.video_fullscreen = false;
                 this.stop_video();
                 if was {
-                    media_cache::clear_lightbox_hd();
+                    media_cache::release_after_lightbox();
                     let _ = media_cache::flush_dropped_images(cx);
-                    media_cache::purge_allocator_memory();
+                    this.schedule_post_close_reclaim(cx);
                 }
             }
             cx.notify();
@@ -160,8 +163,43 @@ impl LightboxView {
             video_url: String::new(),
             video_tick_running: false,
             video_fullscreen: false,
+            close_reclaim_seq: 0,
+            cached_matched_msg_idx: None,
             _subs: vec![sub],
         }
+    }
+
+    /// Xả RAM/VRAM 2 nhịp trễ sau khi đóng Lightbox:
+    /// - Nhịp 1 (~140ms): sau khi GPUI vẽ xong khung không còn Lightbox (`finish_frame` đã xoá texture
+    ///   khỏi `WgpuAtlas`), luồng `wgpu-atlas-reclaim` đã poll GPU và `ffmpeg` đã thoát + thả `scratch`.
+    /// - Nhịp 2 (+400ms): quét nốt phần driver/allocator hoàn trả muộn để đưa RSS về mức nền.
+    fn schedule_post_close_reclaim(&mut self, cx: &mut Context<Self>) {
+        self.close_reclaim_seq = self.close_reclaim_seq.wrapping_add(1);
+        let my_seq = self.close_reclaim_seq;
+        cx.spawn(async move |this, cx| {
+            for delay_ms in [140u64, 400u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if view.close_reclaim_seq != my_seq
+                            || view.was_open
+                            || view.store.read(cx).lightbox.is_some()
+                        {
+                            return false;
+                        }
+                        let _ = media_cache::flush_dropped_images(cx);
+                        media_cache::purge_allocator_memory();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn stop_video(&mut self) {
@@ -269,14 +307,16 @@ impl LightboxView {
         self.pan_y = 0.0;
         self.pan_drag = None;
         self.was_open = false;
+        self.last_slide_key.clear();
+        self.cached_matched_msg_idx = None;
         self.store.update(cx, |s, cx| {
             s.close_popovers();
             s.lightbox = None;
             cx.notify();
         });
-        media_cache::clear_lightbox_hd();
+        media_cache::release_after_lightbox();
         let _ = media_cache::flush_dropped_images(cx);
-        media_cache::purge_allocator_memory();
+        self.schedule_post_close_reclaim(cx);
     }
 
     fn step(&mut self, delta: i64, cx: &mut Context<Self>) {
@@ -568,7 +608,8 @@ impl Render for LightboxView {
         // Reset zoom/pan khi chuyển sang ảnh/video khác + tự phát video trực tiếp + prefetch lân cận.
         let slide_key = format!("{}:{}:{}", index, item.video, item.url);
         if self.last_slide_key != slide_key {
-            self.last_slide_key = slide_key;
+            self.last_slide_key = slide_key.clone();
+            self.cached_matched_msg_idx = None;
             self.zoom = 1.0;
             self.pan_x = 0.0;
             self.pan_y = 0.0;
@@ -1565,39 +1606,58 @@ impl Render for LightboxView {
         }
 
         // --- Thanh cảm xúc dùng chung (pill tổng số + nút thả nhanh + mở popup chung đồng bộ realtime) ---
+        // Dùng chỉ mục đệm O(1) theo `slide_key` để tránh quét tuyến tính `s.messages` 30 lần/giây khi phát video.
         let matched_msg: Option<(usize, api::Message)> = if vid_fs {
             None
         } else {
+            let matches_item = |msg: &api::Message| -> bool {
+                if (!item.msg_id.is_empty() && msg.id == item.msg_id)
+                    || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
+                {
+                    return true;
+                }
+                msg.attachment.as_ref().is_some_and(|a| {
+                    (!item.url.is_empty()
+                        && (a.url == item.url || a.href == item.url || a.thumb == item.url))
+                        || (!item.thumb.is_empty()
+                            && (a.thumb == item.thumb || a.url == item.thumb))
+                })
+            };
             let s = self.store.read(cx);
-            let mut found = None;
-            if !item.msg_id.is_empty() || !item.cli_id.is_empty() {
-                found = s
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .find(|(_, msg)| {
-                        (!item.msg_id.is_empty() && msg.id == item.msg_id)
-                            || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
-                    })
-                    .map(|(i, msg)| (i, msg.clone()));
-            }
-            if found.is_none() {
-                found = s
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, msg)| {
-                        msg.attachment.as_ref().is_some_and(|a| {
-                            (!item.url.is_empty()
-                                && (a.url == item.url || a.href == item.url || a.thumb == item.url))
-                                || (!item.thumb.is_empty()
-                                    && (a.thumb == item.thumb || a.url == item.thumb))
+            let cached_idx = self
+                .cached_matched_msg_idx
+                .as_ref()
+                .filter(|(k, _)| k == &self.last_slide_key)
+                .map(|(_, idx)| *idx);
+            let resolved_idx = match cached_idx {
+                Some(Some(i)) if s.messages.get(i).is_some_and(matches_item) => Some(i),
+                Some(None) => None,
+                _ => {
+                    let found_idx = if !item.msg_id.is_empty() || !item.cli_id.is_empty() {
+                        s.messages.iter().position(|msg| {
+                            (!item.msg_id.is_empty() && msg.id == item.msg_id)
+                                || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
                         })
-                    })
-                    .map(|(i, msg)| (i, msg.clone()));
-            }
-            found
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        s.messages.iter().rposition(|msg| {
+                            msg.attachment.as_ref().is_some_and(|a| {
+                                (!item.url.is_empty()
+                                    && (a.url == item.url
+                                        || a.href == item.url
+                                        || a.thumb == item.url))
+                                    || (!item.thumb.is_empty()
+                                        && (a.thumb == item.thumb || a.url == item.thumb))
+                            })
+                        })
+                    });
+                    self.cached_matched_msg_idx = Some((self.last_slide_key.clone(), found_idx));
+                    found_idx
+                }
+            };
+            resolved_idx.and_then(|i| s.messages.get(i).map(|msg| (i, msg.clone())))
         };
 
         if !vid_fs {

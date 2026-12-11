@@ -221,8 +221,14 @@ static CACHE: OnceLock<Mutex<CacheInner>> = OnceLock::new();
 static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
+static LIGHTBOX_GEN: AtomicU64 = AtomicU64::new(1);
 static DROPPED_BYTES_SINCE_PURGE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static BG_PURGE_INFLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Giới hạn tổng dung lượng BGRA cho 1 ảnh GIF động (tránh 1 GIF 36 frame phình 60–100 MB VRAM/RAM).
+const MAX_ANIM_GIF_BYTES: usize = 16 * 1024 * 1024;
 
 #[inline]
 fn next_tick() -> u64 {
@@ -291,11 +297,14 @@ fn flush_dropped_images_inner(window: Option<&mut gpui::Window>, cx: &mut gpui::
             )
         });
         if let Ok(mut g) = lp.lock() {
-            if g.elapsed().as_secs() >= 6 {
+            if g.elapsed().as_secs() >= 15 {
                 *g = std::time::Instant::now();
                 DROPPED_BYTES_SINCE_PURGE.store(0, Ordering::Relaxed);
                 drop(g);
-                purge_allocator_memory();
+                // Thu gom nhanh heap của luồng UI (không force chặn khung hình 30/120Hz)
+                // và đẩy việc trả trang RAM sâu (`mi_collect(true)` + `malloc_trim`) sang nền.
+                collect_ui_thread_soft();
+                schedule_background_purge();
             }
         }
     }
@@ -311,6 +320,28 @@ pub fn flush_dropped_images(cx: &mut gpui::App) -> usize {
 /// Biến thể gọi ngay trong `Render::render` để giải phóng tức thì trên cửa sổ đang vẽ.
 pub fn flush_dropped_images_in_window(window: &mut gpui::Window, cx: &mut gpui::App) -> usize {
     flush_dropped_images_inner(Some(window), cx)
+}
+
+fn collect_ui_thread_soft() {
+    unsafe {
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(false);
+    }
+}
+
+fn schedule_background_purge() {
+    if BG_PURGE_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    super::spawn_bg(async move {
+        let _ = tokio::task::spawn_blocking(purge_allocator_memory).await;
+        BG_PURGE_INFLIGHT.store(false, Ordering::Release);
+    });
 }
 
 /// Yêu cầu bộ cấp phát `mimalloc` (Rust) & `glibc` (SQLite/Mesa) trả ngay các trang RAM rảnh về OS.
@@ -330,11 +361,27 @@ pub fn purge_allocator_memory() {
     }
 }
 
-/// Xả ngay toàn bộ ảnh HD Lightbox khỏi RAM & xếp hàng giải phóng GPU Texture Atlas khi đóng Lightbox.
+/// Xả ngay toàn bộ ảnh HD Lightbox khỏi RAM, vô hiệu hóa các tác vụ tải HD đang chạy nền
+/// (`LIGHTBOX_GEN`) & xếp hàng giải phóng GPU Texture Atlas khi đóng Lightbox.
 pub fn clear_lightbox_hd() {
+    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
+    }
+    enqueue_drops(dropped);
+}
+
+/// Xả sạch ảnh HD Lightbox và hạ mềm phần cache media/filmstrip tích tụ sau khi đóng Lightbox:
+/// - Vô hiệu hoá mọi tác vụ tải HD in-flight (`LIGHTBOX_GEN`) để không chèn ngược 12–48 MB sau khi đã đóng.
+/// - Giữ lại ~24 MB ảnh chat nóng + ~28 MB avatar/thumb gần nhất để quay về cửa sổ chat 0ms không chớp.
+pub fn release_after_lightbox() {
+    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    let mut dropped = Vec::new();
+    if let Ok(mut g) = cache().lock() {
+        g.lightbox_hd.clear(&mut dropped);
+        g.media.evict_over_limit(48, 24 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(480, 28 * 1024 * 1024, &mut dropped);
     }
     enqueue_drops(dropped);
 }
@@ -343,6 +390,7 @@ pub fn clear_lightbox_hd() {
 /// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 6 MB và ảnh chat xuống 12 MB
 /// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
 pub fn trim_for_tray() {
+    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
@@ -358,6 +406,7 @@ pub fn trim_for_tray() {
 }
 
 pub fn clear_cache() {
+    LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.avatars.clear(&mut dropped);
@@ -469,18 +518,31 @@ pub fn decode_bytes_to_render_image_sized(
                     return Some(Arc::new(RenderImage::new(frames)));
                 }
             } else {
-                // Giới hạn kích thước mỗi khung GIF động để 1 ảnh GIF 36 frame không phình >40–100 MB VRAM.
-                let gif_max_dim = if target_w > 0 { target_w.min(640) } else { 720 };
+                // Giới hạn cả cạnh tối đa lẫn tổng dung lượng toàn bộ khung GIF động (≤ 16 MB BGRA)
+                // để 1 ảnh GIF 36 frame không bao giờ phình 50–100 MB VRAM/RAM hay đuổi sạch Pool::Media.
+                let gif_max_dim = if target_w > 0 { target_w.min(480) } else { 540 };
                 let raw_frames: Vec<Frame> = dec.into_frames().flatten().take(36).collect();
+                let frame_count = raw_frames.len().max(1);
+                let max_bytes_per_frame = (MAX_ANIM_GIF_BYTES / frame_count).max(64 * 1024);
+                let max_pixels_per_frame = (max_bytes_per_frame / 4) as f64;
                 let mut frames = SmallVec::<[Frame; 1]>::new();
                 for f in raw_frames {
                     let delay = f.delay();
                     let mut rgba = f.into_buffer();
-                    let max_side = rgba.width().max(rgba.height());
-                    if max_side > gif_max_dim {
-                        let scale = gif_max_dim as f64 / max_side as f64;
-                        let nw = ((rgba.width() as f64) * scale).round().max(1.0) as u32;
-                        let nh = ((rgba.height() as f64) * scale).round().max(1.0) as u32;
+                    let (rw, rh) = (rgba.width().max(1), rgba.height().max(1));
+                    let max_side = rw.max(rh);
+                    let mut scale = if max_side > gif_max_dim {
+                        gif_max_dim as f64 / max_side as f64
+                    } else {
+                        1.0
+                    };
+                    let pixels = (rw as f64) * (rh as f64);
+                    if pixels * scale * scale > max_pixels_per_frame {
+                        scale = scale.min((max_pixels_per_frame / pixels).sqrt());
+                    }
+                    if scale < 0.999 {
+                        let nw = ((rw as f64) * scale).round().max(1.0) as u32;
+                        let nh = ((rh as f64) * scale).round().max(1.0) as u32;
                         rgba = image::imageops::resize(
                             &rgba,
                             nw,
@@ -688,8 +750,16 @@ pub fn request_image(
 
     let src_bg = src.clone();
     let key_bg = key.clone();
+    let lb_gen = LIGHTBOX_GEN.load(Ordering::SeqCst);
     super::spawn_bg(async move {
         let bytes = fetch_raw_bytes(&src_bg, width).await;
+        // Nếu Lightbox đã đóng trong lúc tải mạng: bỏ qua giải mã HD để không tốn CPU/RAM vô ích.
+        if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
+            if let Ok(mut g) = cache().lock() {
+                let _ = g.inflight.remove(&key_bg);
+            }
+            return;
+        }
         let decoded = match bytes {
             Some(b) => tokio::task::spawn_blocking(move || {
                 decode_bytes_to_render_image_sized(&b, width, rotate_deg)
@@ -702,16 +772,20 @@ pub fn request_image(
         let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
-            if let Some(img) = decoded {
+            if pool == Pool::LightboxHd && LIGHTBOX_GEN.load(Ordering::SeqCst) != lb_gen {
+                // Lightbox đã đóng trong khi đang giải mã: thả ngay `decoded` thay vì chèn ngược 12–48 MB vào cache.
+                Vec::new()
+            } else if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
                 g.pool_mut(pool)
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
+                ws
             } else {
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
                 g.failed
                     .insert(key_bg.clone(), (std::time::Instant::now(), retries.saturating_add(1)));
+                ws
             }
-            ws
         } else {
             Vec::new()
         };
@@ -1262,5 +1336,36 @@ mod tests {
         assert!(matches!(pool_for_width(160), Pool::Avatar));
         assert!(matches!(pool_for_width(0), Pool::LightboxHd));
         assert!(matches!(pool_for_width(480), Pool::Media));
+    }
+
+    #[test]
+    fn release_after_lightbox_bumps_gen_and_caps_pools() {
+        let gen_before = LIGHTBOX_GEN.load(Ordering::SeqCst);
+        release_after_lightbox();
+        let gen_after = LIGHTBOX_GEN.load(Ordering::SeqCst);
+        assert!(gen_after > gen_before);
+        let g = cache().lock().unwrap();
+        assert_eq!(g.lightbox_hd.entries.len(), 0);
+        assert!(g.media.cur_bytes <= 24 * 1024 * 1024 || g.media.entries.len() <= 1);
+        assert!(g.avatars.cur_bytes <= 28 * 1024 * 1024 || g.avatars.entries.len() <= 1);
+    }
+
+    #[test]
+    fn animated_gif_total_bytes_stays_within_budget() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for i in 0..24u8 {
+                let rgba = RgbaImage::from_pixel(640, 640, image::Rgba([i.wrapping_mul(10), 80, 160, 255]));
+                let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(60, 1));
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let rendered = decode_bytes_to_render_image_sized(&gif_bytes, 0, 0).expect("decode gif");
+        let total = render_image_bytes(&rendered);
+        assert!(
+            total <= MAX_ANIM_GIF_BYTES + 2 * 1024 * 1024,
+            "animated GIF bytes ({total}) exceeded budget ({MAX_ANIM_GIF_BYTES})"
+        );
     }
 }
