@@ -2307,11 +2307,7 @@ impl AppCore {
             // Giữ tên gốc — "My Documents" hiển thị đúng tên file người dùng gửi.
             clean_name
         };
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "zalux-cloud-upload-{}-{}",
-            std::process::id(),
-            now_millis()
-        ));
+        let tmp_dir = crate::media::create_private_temp_dir("zalux-cloud-upload")?;
         let saved = match self.save_original_to_dir(url, &fname, &tmp_dir).await {
             Ok(p) => p,
             Err(e) => {

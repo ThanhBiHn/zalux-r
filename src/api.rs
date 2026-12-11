@@ -4463,6 +4463,11 @@ pub async fn group_set_video_device(path: String) -> Result<Value, String> {
     zalo_app::group_engine::restart_camera_if_on(&shared().core).await
 }
 
+/// Thư mục chứa ảnh dán tạm từ clipboard (`<data_dir>/paste`).
+pub fn paste_dir() -> std::path::PathBuf {
+    shared().core.data_dir.join("paste")
+}
+
 pub fn rich_cache_dir() -> std::path::PathBuf {
     shared().core.data_dir.join("rich-cache")
 }

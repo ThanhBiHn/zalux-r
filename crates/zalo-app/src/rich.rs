@@ -377,6 +377,27 @@ pub fn decode_content(content: &str) -> Option<Value> {
     }
 }
 
+/// Trần dung lượng sau giải nén cho payload rich message (gzip/zlib). Template
+/// thật chỉ vài chục KB; chặn "bom giải nén" vài MB nở ra hàng GB gây OOM.
+const MAX_DECOMPRESSED_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Trần dung lượng body tải về từ `data_url` (trước giải nén).
+const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Đọc hết `r` nhưng trả lỗi nếu vượt `limit` byte.
+fn read_to_end_capped<R: std::io::Read>(r: R, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    r.take(limit + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "dữ liệu giải nén vượt giới hạn",
+        ));
+    }
+    Ok(out)
+}
+
 /// Giải mã trường `zinstantData.data` dạng `base64(gzip/zlib(JSON))` của `chat.webcontent.v2`
 /// (chứa `item`, `pcItem`, và `bundle_data` cho các thẻ ZNS như Long Châu, MBBank...).
 fn decode_zinstant_data_blob(zin_data: &Value) -> Value {
@@ -398,26 +419,20 @@ fn decode_zinstant_data_blob(zin_data: &Value) -> Value {
         return Value::Null;
     };
     let unpacked: Vec<u8> = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        use std::io::Read as _;
-        let mut out = Vec::new();
-        if flate2::read::GzDecoder::new(bytes.as_slice())
-            .read_to_end(&mut out)
-            .is_ok()
-        {
-            out
-        } else {
-            return Value::Null;
+        match read_to_end_capped(
+            flate2::read::GzDecoder::new(bytes.as_slice()),
+            MAX_DECOMPRESSED_BYTES,
+        ) {
+            Ok(out) => out,
+            Err(_) => return Value::Null,
         }
     } else if bytes.len() >= 2 && bytes[0] == 0x78 && matches!(bytes[1], 0x01 | 0x9c | 0xda) {
-        use std::io::Read as _;
-        let mut out = Vec::new();
-        if flate2::read::ZlibDecoder::new(bytes.as_slice())
-            .read_to_end(&mut out)
-            .is_ok()
-        {
-            out
-        } else {
-            return Value::Null;
+        match read_to_end_capped(
+            flate2::read::ZlibDecoder::new(bytes.as_slice()),
+            MAX_DECOMPRESSED_BYTES,
+        ) {
+            Ok(out) => out,
+            Err(_) => return Value::Null,
         }
     } else {
         bytes
@@ -2205,6 +2220,10 @@ impl HEl {
     }
 }
 
+/// Độ sâu lồng thẻ tối đa khi parse HTML. Template thật chỉ vài chục cấp; HTML
+/// lồng hàng chục nghìn `<div>` sẽ làm tràn stack ở các bước duyệt cây đệ quy.
+const MAX_HTML_DEPTH: usize = 128;
+
 /// Parse HTML thành cây node tối giản; KHÔNG panic với HTML hỏng (tag chưa
 /// đóng, quote chưa khép, EOF giữa chừng, thẻ lạ).
 pub(crate) fn parse_html(src: &str) -> Vec<HN> {
@@ -2230,8 +2249,11 @@ pub(crate) fn parse_html(src: &str) -> Vec<HN> {
         }
         match bytes[j] {
             b'!' => {
-                if src.len() >= j + 2 && &src[j..j + 2] == "--" {
-                    i = find_sub(bytes, j + 2, b"-->").map(|p| p + 3).unwrap_or(bytes.len());
+                // So khớp theo byte: `bytes[j]` là `!`, comment bắt đầu bằng `<!--`.
+                // (Bản cũ cắt `&src[j..j + 2]` — so `"!x"` với `"--"` nên không bao giờ
+                // khớp, và panic khi `j + 2` rơi giữa ký tự UTF-8 nhiều byte, vd `<!é`.)
+                if bytes[j..].starts_with(b"!--") {
+                    i = find_sub(bytes, j + 3, b"-->").map(|p| p + 3).unwrap_or(bytes.len());
                 } else {
                     i = find_byte(bytes, j, b'>').map(|p| p + 1).unwrap_or(bytes.len());
                 }
@@ -2274,7 +2296,12 @@ pub(crate) fn parse_html(src: &str) -> Vec<HN> {
                     };
                     i = end_after;
                     attach(&mut stack, &mut out, el);
-                } else if VOID_TAGS.contains(&name.as_str()) || self_closed {
+                } else if VOID_TAGS.contains(&name.as_str())
+                    || self_closed
+                    || stack.len() >= MAX_HTML_DEPTH
+                {
+                    // Quá `MAX_HTML_DEPTH` cấp: gắn như thẻ rỗng, con của nó rơi về cha
+                    // → cây luôn nông, các hàm duyệt đệ quy không tràn stack.
                     i = next;
                     attach(&mut stack, &mut out, el);
                 } else {
@@ -3655,13 +3682,9 @@ fn extract_flatbuffers_zinstant_html(raw: &[u8]) -> Option<String> {
 }
 
 fn decode_zinstant_bytes(bytes: &[u8]) -> Result<String, String> {
-    use std::io::Read;
     let raw: Vec<u8> = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut dec = flate2::read::GzDecoder::new(bytes);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)
-            .map_err(|e| format!("giải nén gzip lỗi: {e}"))?;
-        out
+        read_to_end_capped(flate2::read::GzDecoder::new(bytes), MAX_DECOMPRESSED_BYTES)
+            .map_err(|e| format!("giải nén gzip lỗi: {e}"))?
     } else {
         bytes.to_vec()
     };
@@ -3750,7 +3773,7 @@ pub async fn fetch_zinstant_payload(url: &str, cache_dir: &Path) -> Result<Strin
     let mut last_err = String::from("không tải được template");
     for cand in zinstant_candidate_urls(&url) {
         match client.get(&cand).send().await {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
+            Ok(res) if res.status().is_success() => match crate::media::read_body_capped(res, MAX_PAYLOAD_BYTES).await {
                 Ok(bytes) => match decode_zinstant_bytes(&bytes) {
                     Ok(body) => {
                         write_cached(cache_dir, &url, &body);
