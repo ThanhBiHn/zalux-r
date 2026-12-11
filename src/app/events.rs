@@ -1214,7 +1214,8 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
             .lock()
             .map(|mut state| {
                 let first_chunk_ready = chunk_done == Some(0) && state.0 != Some(0);
-                let periodic = state.1.elapsed() >= Duration::from_secs(12) && prog.messages > 0;
+                // Giãn nhịp làm mới sidebar lên 20s khi đang sync nền để tránh làm lag thao tác đọc/gõ.
+                let periodic = state.1.elapsed() >= Duration::from_secs(20) && prog.messages > 0;
                 if first_chunk_ready || periodic {
                     state.0 = chunk_done;
                     state.1 = Instant::now();
@@ -1229,12 +1230,16 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
     };
 
     if should_refresh {
-        api::invalidate_all_msg_caches();
         let (sess_gen, active, active_empty) = {
             let s = store.read(cx);
             (s.session_gen, s.active.clone(), s.messages.is_empty())
         };
         let should_reload_active = is_final || active_empty;
+        // Chỉ xoá toàn bộ cache tin nhắn khi đồng bộ hoàn tất hoặc hội thoại đang mở đang trống —
+        // tránh xoá cache mỗi 20s làm giật khung chat đang đọc khi sync chạy nền.
+        if should_reload_active {
+            api::invalidate_all_msg_caches();
+        }
         let store_s = store.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let still_valid =
@@ -1513,13 +1518,14 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                 && m.mine
                                 && x.kind == m.kind
                                 && x.text == m.text
-                                && (x.ts - m.ts).abs() < 15_000)
+                                && (x.ts - m.ts).abs() < 120_000)
                     });
 
                     if let Some(idx) = dup_idx {
                         merge_duplicate_message(&mut s.messages[idx], m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
+                        s.bump_messages_rev();
                     } else if s.has_newer {
                         // Đang xem cửa sổ lịch sử cũ (sau khi nhảy tìm kiếm):
                         // không trộn tin live mới vào cửa sổ cũ; nếu là tin của mình thì kéo về mới nhất,
@@ -1534,6 +1540,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                             s.messages.push(m);
                             dedupe_messages(&mut s.messages);
                             s.messages.sort_by_key(|x| x.ts);
+                            s.bump_messages_rev();
                             s.at_bottom = true;
                             s.unread_below = 0;
                             s.scroll_seq = s.scroll_seq.saturating_add(1);
@@ -1547,6 +1554,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         s.messages.push(m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
+                        s.bump_messages_rev();
                         let trimmed = if stick {
                             trim_messages_vec_to_window(&mut s.messages)
                         } else {
@@ -1727,6 +1735,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     );
                 }
                 if hit {
+                    s.bump_messages_rev();
                     api::update_thread_msg_cache(&tid, &s.messages);
                     cx.notify();
                 }

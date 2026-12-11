@@ -5,6 +5,7 @@
 pub mod appicon;
 pub mod dock_badge;
 pub mod notification;
+pub mod single_instance;
 pub mod sound;
 pub mod tray;
 pub mod updater;
@@ -93,6 +94,7 @@ pub struct SystemManager;
 impl SystemManager {
     /// Khởi tạo notification, sounds, emoji assets, desktop entry (appicon) và system tray.
     pub fn install(event_tx: EventTx) {
+        notification::ensure_windows_aumid_registered();
         notification::set_event_tx(event_tx.clone());
         sound::prepare(&sound::sounds_dir());
         ensure_bundled_emoji_assets_in(&window_state::shell_data_dir());

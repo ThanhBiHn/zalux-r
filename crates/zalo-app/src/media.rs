@@ -179,28 +179,60 @@ impl AppCore {
         let data_dir = self.data_dir.clone();
         let tid = thread_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<Value, String> {
-            let rows = db.with_read(|conn| -> Result<Vec<(String, String, String, i64)>, String> {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts FROM messages
-                         WHERE thread_id=?1 AND msg_type NOT IN ('chat.delete','chat.undo')
+            let rows = db.with_read(
+                |conn| -> Result<Vec<(String, String, String, i64, String, String)>, String> {
+                    let mut out: Vec<(String, String, String, i64, String, String)> = Vec::new();
+                    let queries = [
+                        // 1) Ảnh & Video riêng biệt — tin nhắn chữ không bao giờ đẩy video/ảnh cũ khỏi kho lưu trữ.
+                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
+                                COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
+                         FROM messages
+                         WHERE thread_id=?1
+                           AND msg_type IN ('chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg')
                            AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
+                         ORDER BY ts DESC, id DESC LIMIT 3000",
+                        // 2) Tệp tin riêng biệt.
+                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
+                                COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
+                         FROM messages
+                         WHERE thread_id=?1
+                           AND msg_type IN ('share.file','chat.file')
+                           AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
+                         ORDER BY ts DESC, id DESC LIMIT 1500",
+                        // 3) Liên kết / thẻ web (cả tin có URL lẫn thẻ recommended/webcontent/link).
+                        "SELECT COALESCE(msg_type,''), text, COALESCE(content,''), ts,
+                                COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
+                         FROM messages
+                         WHERE thread_id=?1
+                           AND COALESCE(trashed,0)=0 AND COALESCE(hidden,0)=0
+                           AND msg_type NOT IN ('chat.delete','chat.undo','chat.photo','chat.doodle','chat.video.msg','chat.video','chat.video.live.msg','share.file','chat.file')
+                           AND (
+                               msg_type IN ('chat.recommended','chat.list.action','chat.webcontent','chat.webcontent.v2','chat.link')
+                               OR text LIKE '%http://%'
+                               OR text LIKE '%https://%'
+                           )
                          ORDER BY ts DESC, id DESC LIMIT 1000",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map(rusqlite::params![tid], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(|e| e.to_string())?;
-                Ok(rows.flatten().collect())
-            })??;
-            let mut val = media_from_rows_with_ts(rows, Some(&data_dir));
+                    ];
+                    for sql in queries {
+                        let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
+                        let iter = stmt
+                            .query_map(rusqlite::params![tid], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, String>(4)?,
+                                    r.get::<_, String>(5)?,
+                                ))
+                            })
+                            .map_err(|e| e.to_string())?;
+                        out.extend(iter.flatten());
+                    }
+                    Ok(out)
+                },
+            )??;
+            let mut val = media_from_rows_with_meta(rows, Some(&data_dir));
             // Ưu tiên tra cứu kho `local_files` theo tài khoản (không trùng tên chéo nhóm/tài khoản).
             if let Some(arr) = val.get_mut("files").and_then(|x| x.as_array_mut()) {
                 for item in arr.iter_mut() {
@@ -1905,6 +1937,74 @@ fn decode_any_image(path: &std::path::Path) -> Result<image::DynamicImage, Strin
     Err("không giải mã được ảnh".into())
 }
 
+/// Chuẩn hoá tệp ảnh vừa tải về từ CDN Zalo (vd `.jxl`, `.heic`, `.avif`, không đuôi,
+/// hoặc `.jpg` nhưng thực chất chứa byte JPEG XL) sang `.jpg`/`.png` tiêu chuẩn trong `tmp_dir`
+/// để `plan_upload` + `send_file` luôn nhận diện `UploadKind::Image` và gửi qua `photo_original/send`
+/// (hiện đầy đủ preview trong My Documents / Cloud thay vì rơi thành tệp đính kèm).
+pub(crate) fn normalize_image_for_upload(path: &Path, tmp_dir: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Đã là ảnh tiêu chuẩn mà `image` đọc được kích thước → giữ nguyên không mã hoá lại.
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp")
+        && image_dimensions(path).0.is_some()
+    {
+        return path.to_path_buf();
+    }
+
+    // Kiểm tra xem tệp có phải là ảnh thực thụ hay không (qua đuôi ảnh hoặc magic bytes).
+    let ext_looks_image = matches!(
+        ext.as_str(),
+        "" | "jxl" | "heic" | "heif" | "avif" | "jfif" | "jpg" | "jpeg" | "png" | "webp" | "bmp" | "bin"
+    );
+    let magic_looks_image = std::fs::File::open(path)
+        .ok()
+        .and_then(|mut f| {
+            use std::io::Read as _;
+            let mut hdr = [0u8; 16];
+            let n = f.read(&mut hdr).ok()?;
+            let b = &hdr[..n];
+            let is_jxl = (b.len() >= 2 && b[0] == 0xFF && b[1] == 0x0A)
+                || (b.len() >= 12 && &b[..12] == b"\x00\x00\x00\x0cJXL \r\n\x87\n");
+            let is_std = image::guess_format(b).is_ok();
+            Some(is_jxl || is_std)
+        })
+        .unwrap_or(false);
+
+    if !ext_looks_image && !magic_looks_image {
+        return path.to_path_buf();
+    }
+
+    let Ok(img) = decode_any_image(path) else {
+        return path.to_path_buf();
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("zalux-cloud");
+    let has_alpha = img.color().has_alpha();
+    if has_alpha {
+        let out = tmp_dir.join(format!("{stem}-upload.png"));
+        if img.save_with_format(&out, image::ImageFormat::Png).is_ok() {
+            return out;
+        }
+    } else {
+        let out = tmp_dir.join(format!("{stem}-upload.jpg"));
+        let rgb = img.to_rgb8();
+        if let Ok(mut f) = std::fs::File::create(&out) {
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 92);
+            if enc.encode_image(&rgb).is_ok() {
+                return out;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn decode_jxl_image(path: &std::path::Path) -> Result<image::DynamicImage, String> {
     let jxl = jxl_oxide::JxlImage::builder()
         .open(path)
@@ -2146,8 +2246,20 @@ fn host_of_url(raw: &str) -> String {
         .unwrap_or_default()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn media_from_rows_with_ts(
     rows: Vec<(String, String, String, i64)>,
+    data_dir: Option<&Path>,
+) -> Value {
+    let with_meta = rows
+        .into_iter()
+        .map(|(a, b, c, ts)| (a, b, c, ts, String::new(), String::new()))
+        .collect();
+    media_from_rows_with_meta(with_meta, data_dir)
+}
+
+fn media_from_rows_with_meta(
+    rows: Vec<(String, String, String, i64, String, String)>,
     data_dir: Option<&Path>,
 ) -> Value {
     let mut photos: Vec<Value> = Vec::new();
@@ -2157,27 +2269,36 @@ fn media_from_rows_with_ts(
     let mut seen_file = std::collections::HashSet::new();
     let mut seen_link = std::collections::HashSet::new();
 
-    for (mt, text, content, ts) in rows {
+    for (mt, text, content, ts, msg_id, cli_id) in rows {
         let c = serde_json::from_str::<Value>(&content).unwrap_or(Value::Null);
         match mt.as_str() {
             // GIF Zalo (`chat.gif`) được tính như sticker — KHÔNG gom vào mục Ảnh/Video.
-            "chat.photo" | "chat.doodle" | "chat.video.msg" | "chat.video" => {
-                let thumb = c.get("thumb").and_then(|x| x.as_str()).unwrap_or("");
-                let raw_href = c.get("href").and_then(|x| x.as_str()).unwrap_or("");
+            "chat.photo" | "chat.doodle" | "chat.video.msg" | "chat.video" | "chat.video.live.msg" => {
+                let params_val = match c.get("params") {
+                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+                    Some(v @ Value::Object(_)) => Some(v.clone()),
+                    _ => None,
+                };
+                let pick_http = |v: Option<&Value>, k: &str| -> Option<String> {
+                    v.and_then(|o| o.get(k))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                        .map(str::to_string)
+                };
+                let thumb_owned = c
+                    .get("thumb")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| pick_http(params_val.as_ref(), "thumb"))
+                    .or_else(|| pick_http(params_val.as_ref(), "thumbUrl"))
+                    .unwrap_or_default();
+                let thumb = thumb_owned.as_str();
+                let raw_href = c.get("href").and_then(|x| x.as_str()).unwrap_or("").trim();
                 let is_photo = matches!(mt.as_str(), "chat.photo" | "chat.doodle");
-                let hd_candidate = if is_photo {
-                    let params_val = match c.get("params") {
-                        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
-                        Some(v @ Value::Object(_)) => Some(v.clone()),
-                        _ => None,
-                    };
-                    let pick_http = |v: Option<&Value>, k: &str| -> Option<String> {
-                        v.and_then(|o| o.get(k))
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-                            .map(str::to_string)
-                    };
+                let best_href = if is_photo {
                     pick_http(Some(&c), "hdUrl")
                         .or_else(|| pick_http(params_val.as_ref(), "hd"))
                         .or_else(|| pick_http(params_val.as_ref(), "hdUrl"))
@@ -2186,9 +2307,21 @@ fn media_from_rows_with_ts(
                         .or_else(|| pick_http(Some(&c), "rawUrl"))
                         .or_else(|| pick_http(params_val.as_ref(), "rawUrl"))
                 } else {
-                    None
+                    (!raw_href.is_empty())
+                        .then(|| raw_href.to_string())
+                        .or_else(|| pick_http(Some(&c), "hdUrl"))
+                        .or_else(|| pick_http(Some(&c), "rawUrl"))
+                        .or_else(|| pick_http(params_val.as_ref(), "fileUrl"))
+                        .or_else(|| pick_http(params_val.as_ref(), "videoUrl"))
+                        .or_else(|| pick_http(params_val.as_ref(), "href"))
+                        .or_else(|| pick_http(params_val.as_ref(), "url"))
+                        .or_else(|| {
+                            let raw_c = content.trim();
+                            (raw_c.starts_with("https://") || raw_c.starts_with("http://"))
+                                .then(|| raw_c.to_string())
+                        })
                 };
-                let href: &str = hd_candidate.as_deref().unwrap_or(raw_href);
+                let href: &str = best_href.as_deref().unwrap_or(raw_href);
                 let url = if !thumb.is_empty() { thumb } else { href };
                 if !url.is_empty() && seen_photo.insert(url.to_string()) {
                     photos.push(json!({
@@ -2197,6 +2330,8 @@ fn media_from_rows_with_ts(
                         "href": if href.is_empty() { url } else { href },
                         "type": mt,
                         "ts": ts,
+                        "msg_id": msg_id,
+                        "cli_id": cli_id,
                     }));
                 }
             }
@@ -2238,10 +2373,12 @@ fn media_from_rows_with_ts(
                         "ext": ext,
                         "synced": synced,
                         "local_path": local_path,
+                        "msg_id": msg_id,
+                        "cli_id": cli_id,
                     }));
                 }
             }
-            "chat.recommended" | "chat.list.action" | "chat.webcontent" | "chat.webcontent.v2" => {
+            "chat.recommended" | "chat.list.action" | "chat.webcontent" | "chat.webcontent.v2" | "chat.link" => {
                 let href = c.get("href").and_then(|x| x.as_str()).unwrap_or("").trim();
                 let action = c.get("action").and_then(|x| x.as_str()).unwrap_or("");
                 if !href.is_empty()
@@ -2262,6 +2399,8 @@ fn media_from_rows_with_ts(
                         "host": host_of_url(href),
                         "thumb": thumb,
                         "ts": ts,
+                        "msg_id": msg_id,
+                        "cli_id": cli_id,
                     }));
                 }
             }
@@ -2275,6 +2414,8 @@ fn media_from_rows_with_ts(
                             "host": host,
                             "thumb": "",
                             "ts": ts,
+                            "msg_id": msg_id,
+                            "cli_id": cli_id,
                         }));
                     }
                 }
@@ -3520,5 +3661,70 @@ mod tests {
         assert_eq!(conv.last_text, "HopDong2026.pdf");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_image_for_upload_converts_misnamed_image_to_uploadable_image_and_leaves_docs_alone() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalux-norm-img-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Ảnh thật lưu với đuôi `.jxl` / `.bin` (hoặc không đuôi) phải được chuẩn hoá thành `UploadKind::Image`.
+        let fake_jxl = dir.join("photo_cdn.jxl");
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 120, 240]));
+        img.save_with_format(&fake_jxl, image::ImageFormat::Png).unwrap();
+        assert_eq!(kind_of(&fake_jxl).unwrap(), UploadKind::File);
+
+        let normalized = normalize_image_for_upload(&fake_jxl, &dir);
+        let plan = plan_upload(&normalized).expect("plan normalized image");
+        assert_eq!(plan.kind, UploadKind::Image);
+        assert_eq!(plan.width, Some(4));
+        assert_eq!(plan.height, Some(4));
+
+        // Tệp tài liệu thật phải giữ nguyên là `UploadKind::File`.
+        let doc = dir.join("BaoCao.pdf");
+        std::fs::write(&doc, b"%PDF-1.7 dummy").unwrap();
+        let kept = normalize_image_for_upload(&doc, &dir);
+        assert_eq!(kept, doc);
+        assert_eq!(plan_upload(&kept).unwrap().kind, UploadKind::File);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_from_rows_supports_live_video_and_params_video_url() {
+        let rows = vec![
+            (
+                "chat.video.live.msg".to_string(),
+                "[Video]".to_string(),
+                r#"{"params":"{\"fileUrl\":\"https://cdn.zalo.me/v1.mp4\",\"thumb\":\"https://cdn.zalo.me/t1.jpg\"}"}"#
+                    .to_string(),
+                2000i64,
+                "m1".to_string(),
+                "c1".to_string(),
+            ),
+            (
+                "chat.video.msg".to_string(),
+                "[Video]".to_string(),
+                r#"{"params":{"videoUrl":"https://cdn.zalo.me/v2.mp4","thumbUrl":"https://cdn.zalo.me/t2.jpg"}}"#
+                    .to_string(),
+                1000i64,
+                "m2".to_string(),
+                "c2".to_string(),
+            ),
+        ];
+        let val = media_from_rows_with_meta(rows, None);
+        let photos = val["photos"].as_array().expect("photos array");
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[0]["type"], "chat.video.live.msg");
+        assert_eq!(photos[0]["href"], "https://cdn.zalo.me/v1.mp4");
+        assert_eq!(photos[0]["thumb"], "https://cdn.zalo.me/t1.jpg");
+        assert_eq!(photos[1]["href"], "https://cdn.zalo.me/v2.mp4");
+        assert_eq!(photos[1]["thumb"], "https://cdn.zalo.me/t2.jpg");
     }
 }

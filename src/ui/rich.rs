@@ -1214,10 +1214,26 @@ fn render_rich_inline(
 // ---------------------------------------------------------------------------
 
 fn infer_friend_name_from_title(title: &str) -> String {
-    let t = title.trim();
+    let t = title.trim().trim_end_matches('.').trim();
     for prefix in ["Bạn vừa kết bạn với ", "Bạn đã kết bạn với "] {
         if let Some(rest) = t.strip_prefix(prefix) {
             let n = rest.trim().trim_end_matches('.').trim();
+            if !n.is_empty() {
+                return n.to_string();
+            }
+        }
+    }
+    for sep in [
+        " được ",
+        " đã tham gia",
+        " vừa tham gia",
+        " đã vào nhóm",
+        " was added",
+        " joined the group",
+        " joined ",
+    ] {
+        if let Some(pos) = t.find(sep) {
+            let n = t[..pos].trim();
             if !n.is_empty() {
                 return n.to_string();
             }
@@ -1284,7 +1300,7 @@ fn render_greeting_ecard(
     }
     let suggested: Vec<(i64, i64, i64)> = pool.into_iter().take(5).collect();
 
-    let (self_av, self_name, peer_av, friend_name) = {
+    let (self_av, self_name, peer_av, friend_name, peer_member) = {
         let s = store.read(cx);
         let self_av = if !s.me.avatar.is_empty() {
             s.me.avatar.clone()
@@ -1298,38 +1314,125 @@ fn render_greeting_ecard(
         };
 
         let fuid = greeting.friend_uid.trim();
-        let lookup = if !fuid.is_empty() {
-            s.friends
-                .iter()
-                .find(|f| f.uid == fuid)
-                .map(|f| (f.avatar.clone(), f.name.clone()))
+        let inferred_name = infer_friend_name_from_title(title);
+        let member_hit: Option<api::GroupMember> = if !fuid.is_empty() {
+            s.group_member_index
+                .get_by_uid(fuid)
+                .cloned()
                 .or_else(|| {
-                    s.threads
-                        .iter()
-                        .find(|th| th.id == fuid)
-                        .map(|th| (th.avatar.clone(), th.name.clone()))
+                    api::cached_user_mini(fuid).map(|u| api::GroupMember {
+                        uid: fuid.to_string(),
+                        name: u.name,
+                        avatar: u.avatar,
+                        global: String::new(),
+                        admin: false,
+                    })
+                })
+                .or_else(|| {
+                    s.friends.iter().find(|f| f.uid == fuid).map(|f| api::GroupMember {
+                        uid: f.uid.clone(),
+                        name: f.name.clone(),
+                        avatar: f.avatar.clone(),
+                        global: String::new(),
+                        admin: false,
+                    })
+                })
+                .or_else(|| {
+                    s.threads.iter().find(|th| th.id == fuid).map(|th| api::GroupMember {
+                        uid: th.id.clone(),
+                        name: th.name.clone(),
+                        avatar: th.avatar.clone(),
+                        global: String::new(),
+                        admin: false,
+                    })
                 })
         } else {
             None
         }
         .or_else(|| {
+            if inferred_name.is_empty() {
+                return None;
+            }
+            s.group_member_index
+                .resolve("", &inferred_name)
+                .cloned()
+                .or_else(|| {
+                    s.friends
+                        .iter()
+                        .find(|f| f.name.trim().eq_ignore_ascii_case(&inferred_name))
+                        .map(|f| api::GroupMember {
+                            uid: f.uid.clone(),
+                            name: f.name.clone(),
+                            avatar: f.avatar.clone(),
+                            global: String::new(),
+                            admin: false,
+                        })
+                })
+                .or_else(|| {
+                    s.threads
+                        .iter()
+                        .find(|th| {
+                            !th.group
+                                && !th.oa
+                                && th.name.trim().eq_ignore_ascii_case(&inferred_name)
+                        })
+                        .map(|th| api::GroupMember {
+                            uid: th.id.clone(),
+                            name: th.name.clone(),
+                            avatar: th.avatar.clone(),
+                            global: String::new(),
+                            admin: false,
+                        })
+                })
+        })
+        .or_else(|| {
             s.active_thread()
                 .filter(|th| !th.group && !th.oa)
-                .map(|th| (th.avatar.clone(), th.name.clone()))
-        })
-        .unwrap_or_default();
+                .map(|th| api::GroupMember {
+                    uid: th.id.clone(),
+                    name: th.name.clone(),
+                    avatar: th.avatar.clone(),
+                    global: String::new(),
+                    admin: false,
+                })
+        });
 
         let peer_av = if !greeting.avatar_url.is_empty() {
             greeting.avatar_url.clone()
         } else {
-            lookup.0
+            member_hit
+                .as_ref()
+                .map(|m| m.avatar.clone())
+                .unwrap_or_default()
         };
-        let friend_name = if !lookup.1.trim().is_empty() {
-            lookup.1.trim().to_string()
-        } else {
-            infer_friend_name_from_title(title)
-        };
-        (self_av, self_name, peer_av, friend_name)
+        let friend_name = member_hit
+            .as_ref()
+            .map(|m| m.name.trim().to_string())
+            .filter(|nm| !nm.is_empty())
+            .unwrap_or(inferred_name);
+
+        let peer_member = member_hit
+            .map(|mut m| {
+                if m.avatar.is_empty() {
+                    m.avatar = peer_av.clone();
+                }
+                if m.name.trim().is_empty() {
+                    m.name = friend_name.clone();
+                }
+                m
+            })
+            .or_else(|| {
+                (!fuid.is_empty() && fuid != "0").then(|| api::GroupMember {
+                    uid: fuid.to_string(),
+                    name: friend_name.clone(),
+                    avatar: peer_av.clone(),
+                    global: String::new(),
+                    admin: false,
+                })
+            })
+            .filter(|m| !m.uid.trim().is_empty() && m.uid.trim() != "0");
+
+        (self_av, self_name, peer_av, friend_name, peer_member)
     };
 
     let combined_probe = format!("{title} {subtitle} {}", greeting.bg_url);
@@ -1530,8 +1633,35 @@ fn render_greeting_ecard(
         .pt(px(20.0))
         .pb(px(15.0));
 
-    // Cặp avatar chồng chỉ dành cho thiệp Kết bạn mới; thiệp Sinh nhật / Chúc mừng hiện 1 avatar người nhận
+    // Cặp avatar chồng chỉ dành cho thiệp Kết bạn mới; thiệp Sinh nhật / Chúc mừng / Chào nhóm hiện 1 avatar người nhận
+    // Bấm vào avatar người dùng mở ngay thẻ thông tin cá nhân (`PersonCard`).
     if is_friend_card {
+        let mut peer_ring = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "greet-peer-av-{seed}"
+            ))))
+            .ml(px(-14.0))
+            .p(px(2.5))
+            .rounded_full()
+            .bg(ring_grad.clone())
+            .child(
+                div()
+                    .p(px(2.0))
+                    .rounded_full()
+                    .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                    .child(render_avatar(store, &peer_av, &peer_fallback, 54.0, false, pal, cx)),
+            );
+        if let Some(member) = peer_member {
+            let st_peer = store.clone();
+            peer_ring = peer_ring
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.92))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    social_actions::open_person_card(st_peer.clone(), member.clone(), cx);
+                });
+        }
         body = body.child(
             div()
                 .flex()
@@ -1542,7 +1672,7 @@ fn render_greeting_ecard(
                     div()
                         .p(px(2.5))
                         .rounded_full()
-                        .bg(ring_grad.clone())
+                        .bg(ring_grad)
                         .child(
                             div()
                                 .p(px(2.0))
@@ -1551,41 +1681,41 @@ fn render_greeting_ecard(
                                 .child(render_avatar(store, &self_av, &self_name, 54.0, false, pal, cx)),
                         ),
                 )
-                .child(
-                    div()
-                        .ml(px(-14.0))
-                        .p(px(2.5))
-                        .rounded_full()
-                        .bg(ring_grad)
-                        .child(
-                            div()
-                                .p(px(2.0))
-                                .rounded_full()
-                                .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
-                                .child(render_avatar(store, &peer_av, &peer_fallback, 54.0, false, pal, cx)),
-                        ),
-                ),
+                .child(peer_ring),
         );
     } else {
+        let mut peer_ring = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "greet-peer-av-{seed}"
+            ))))
+            .p(px(2.5))
+            .rounded_full()
+            .bg(ring_grad)
+            .child(
+                div()
+                    .p(px(2.0))
+                    .rounded_full()
+                    .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                    .child(render_avatar(store, &peer_av, &peer_fallback, 58.0, false, pal, cx)),
+            );
+        if let Some(member) = peer_member {
+            let st_peer = store.clone();
+            peer_ring = peer_ring
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.92))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    social_actions::open_person_card(st_peer.clone(), member.clone(), cx);
+                });
+        }
         body = body.child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .pb(px(2.0))
-                .child(
-                    div()
-                        .p(px(2.5))
-                        .rounded_full()
-                        .bg(ring_grad)
-                        .child(
-                            div()
-                                .p(px(2.0))
-                                .rounded_full()
-                                .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
-                                .child(render_avatar(store, &peer_av, &peer_fallback, 58.0, false, pal, cx)),
-                        ),
-                ),
+                .child(peer_ring),
         );
     }
 

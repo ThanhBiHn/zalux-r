@@ -155,72 +155,7 @@ pub fn schedule_pin_search_verify(store: Entity<AppStore>, query: String, cx: &m
 // ---------------------------------------------------------------------------
 
 pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
-    let (sess_gen, tid, is_group) = {
-        let s = store.read(cx);
-        if !s.logged_in {
-            return;
-        }
-        let Some(tid) = s.active.clone() else {
-            return;
-        };
-        let is_group = s
-            .threads
-            .iter()
-            .find(|th| th.id == tid)
-            .map(|th| th.group)
-            .unwrap_or(false);
-        (s.session_gen, tid, is_group)
-    };
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let res = spawn_bg(async move {
-            tokio::join!(
-                api::media(&tid_bg),
-                api::pinned(&tid_bg),
-                api::reminders(&tid_bg),
-                async {
-                    if is_group {
-                        api::group_info(&tid_bg).await
-                    } else {
-                        api::GroupInfo::default()
-                    }
-                }
-            )
-        })
-        .await;
-        if let Ok((media, pins, reminders, mut group)) = res {
-            store.update(cx, |s, cx| {
-                if !s.logged_in || s.session_gen != sess_gen {
-                    return;
-                }
-                if s.active.as_deref() == Some(tid.as_str()) {
-                    s.media = media;
-                    s.pinned = pins;
-                    s.reminders = reminders;
-                    if is_group {
-                        let has_data =
-                            !group.id.is_empty() || !group.members.is_empty() || group.total > 0;
-                        if has_data {
-                            if group.members.is_empty() {
-                                if let Some(prev) = s.group_info_cache.get(&tid) {
-                                    if !prev.members.is_empty() {
-                                        group.members = prev.members.clone();
-                                    }
-                                }
-                            }
-                            s.group_name_draft = group.name.clone();
-                            s.cache_group_info(tid.clone(), group.clone());
-                            s.set_group_info(group);
-                        }
-                    } else {
-                        s.set_group_info(group);
-                    }
-                    cx.notify();
-                }
-            });
-        }
-    })
-    .detach();
+    crate::app::chat_actions::load_info_now(store, cx);
 }
 
 pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {

@@ -26,8 +26,11 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::app::{AppEvent, AppStore, LightboxState, chat_actions, media_cache, spawn_bg};
-use crate::app::video_player::{VideoPlayer, fmt_video_time};
+use crate::app::{
+    AppEvent, AppStore, SideCtxMenu, SideCtxTarget, SideMediaKind, chat_actions, media_cache,
+    spawn_bg,
+};
+use crate::app::video_player::{VideoPlayer, VideoTickState, fmt_video_time, probe_video};
 use crate::i18n::t;
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
@@ -112,6 +115,8 @@ pub struct LightboxView {
     video_url: String,
     video_tick_running: bool,
     video_fullscreen: bool,
+    close_reclaim_seq: u64,
+    cached_matched_msg_idx: Option<(String, Option<usize>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -134,12 +139,13 @@ impl LightboxView {
                 this.pan_y = 0.0;
                 this.pan_drag = None;
                 this.last_slide_key.clear();
+                this.cached_matched_msg_idx = None;
                 this.video_fullscreen = false;
                 this.stop_video();
                 if was {
-                    media_cache::clear_lightbox_hd();
+                    media_cache::release_after_lightbox();
                     let _ = media_cache::flush_dropped_images(cx);
-                    media_cache::purge_allocator_memory();
+                    this.schedule_post_close_reclaim(cx);
                 }
             }
             cx.notify();
@@ -157,8 +163,43 @@ impl LightboxView {
             video_url: String::new(),
             video_tick_running: false,
             video_fullscreen: false,
+            close_reclaim_seq: 0,
+            cached_matched_msg_idx: None,
             _subs: vec![sub],
         }
+    }
+
+    /// Xả RAM/VRAM 2 nhịp trễ sau khi đóng Lightbox:
+    /// - Nhịp 1 (~140ms): sau khi GPUI vẽ xong khung không còn Lightbox (`finish_frame` đã xoá texture
+    ///   khỏi `WgpuAtlas`), luồng `wgpu-atlas-reclaim` đã poll GPU và `ffmpeg` đã thoát + thả `scratch`.
+    /// - Nhịp 2 (+400ms): quét nốt phần driver/allocator hoàn trả muộn để đưa RSS về mức nền.
+    fn schedule_post_close_reclaim(&mut self, cx: &mut Context<Self>) {
+        self.close_reclaim_seq = self.close_reclaim_seq.wrapping_add(1);
+        let my_seq = self.close_reclaim_seq;
+        cx.spawn(async move |this, cx| {
+            for delay_ms in [140u64, 400u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if view.close_reclaim_seq != my_seq
+                            || view.was_open
+                            || view.store.read(cx).lightbox.is_some()
+                        {
+                            return false;
+                        }
+                        let _ = media_cache::flush_dropped_images(cx);
+                        media_cache::purge_allocator_memory();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn stop_video(&mut self) {
@@ -187,13 +228,28 @@ impl LightboxView {
                     .unwrap_or_else(|e| Err(e.to_string()))
                     .map(PathBuf::from)
             };
+            // Dò thông số video (`ffprobe`) trên luồng nền thay vì chặn luồng UI GPUI.
+            let probed_res = match local_res {
+                Ok(path) => {
+                    let path_probe = path.clone();
+                    let probe = spawn_bg(async move {
+                        tokio::task::spawn_blocking(move || probe_video(&path_probe))
+                            .await
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    Ok((path, probe))
+                }
+                Err(err) => Err(err),
+            };
             let _ = this.update(cx, |view, cx| {
                 if view.video_url != url_check {
                     return;
                 }
-                match local_res {
-                    Ok(path) => {
-                        view.video_player.open_file(path, 0.0);
+                match probed_res {
+                    Ok((path, probe)) => {
+                        view.video_player.open_file_probed(path, probe, 0.0);
                         view.ensure_video_tick(cx);
                     }
                     Err(err) => {
@@ -212,27 +268,32 @@ impl LightboxView {
         }
         self.video_tick_running = true;
         cx.spawn(async move |this, cx| {
-            let mut last_seq = 0u64;
+            let mut last_state = VideoTickState::default();
+            let mut sleep_ms = 30u64;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(24))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
-                let keep_going = this
+                let next_step = this
                     .update(cx, |view, cx| {
                         if view.video_url.is_empty() {
                             view.video_tick_running = false;
-                            return false;
+                            return None;
                         }
-                        let snap = view.video_player.snapshot();
-                        if snap.frame_seq != last_seq || snap.playing || snap.loading {
-                            last_seq = snap.frame_seq;
+                        let st = view.video_player.tick_state();
+                        if st != last_state {
+                            last_state = st;
                             cx.notify();
                         }
-                        true
+                        // Khi tạm dừng hoặc đã kết thúc, hạ tần suất kiểm tra xuống ~6Hz (~0% CPU).
+                        let next_ms = if st.playing || st.loading { 30 } else { 150 };
+                        Some(next_ms)
                     })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+                    .ok()
+                    .flatten();
+                match next_step {
+                    Some(ms) => sleep_ms = ms,
+                    None => break,
                 }
             }
         })
@@ -246,14 +307,16 @@ impl LightboxView {
         self.pan_y = 0.0;
         self.pan_drag = None;
         self.was_open = false;
+        self.last_slide_key.clear();
+        self.cached_matched_msg_idx = None;
         self.store.update(cx, |s, cx| {
             s.close_popovers();
             s.lightbox = None;
             cx.notify();
         });
-        media_cache::clear_lightbox_hd();
+        media_cache::release_after_lightbox();
         let _ = media_cache::flush_dropped_images(cx);
-        media_cache::purge_allocator_memory();
+        self.schedule_post_close_reclaim(cx);
     }
 
     fn step(&mut self, delta: i64, cx: &mut Context<Self>) {
@@ -320,41 +383,50 @@ impl LightboxView {
         chat_actions::media_rot_store(self.store.clone(), &url, next_rot, cx);
     }
 
-    fn prefetch_neighbors(&self, state: &LightboxState, cx: &mut App) {
-        let len = state.items.len();
-        let cur_i = state.index;
-        let media_rot = self.store.read(cx).media_rot.clone();
+    fn prefetch_neighbors(&self, cx: &mut App) {
+        let mut jobs: Vec<(String, u32, u32)> = Vec::with_capacity(4);
+        {
+            let s = self.store.read(cx);
+            let Some(state) = s.lightbox.as_ref() else {
+                return;
+            };
+            let len = state.items.len();
+            let cur_i = state.index;
 
-        // Nạp trước tối đa 1 ảnh kế tiếp ở độ phân giải gốc (`width = 0`) trùng đúng khoá `#orig`
-        // với stage chính để lật trang hiển thị sắc nét tức thì.
-        if let Some(next_it) = state.items.get(cur_i.saturating_add(1)) {
-            if !next_it.video && !next_it.url.is_empty() {
-                let rot = m::rot_get(&media_rot, &next_it.url);
-                let _ = request_lb_image(&self.store, &next_it.url, 0, rot, cx);
-            } else if next_it.video && !next_it.thumb.is_empty() {
-                let _ = request_lb_image(&self.store, &next_it.thumb, 640, 0, cx);
-            }
-        }
-        let (ws, we) = filmstrip_window(len, cur_i, FILMSTRIP_WINDOW);
-        for extra_i in [we, we.saturating_add(1), ws.saturating_sub(1)] {
-            if extra_i < len && (extra_i < ws || extra_i >= we) {
-                let it = &state.items[extra_i];
-                let tsrc = if !it.thumb.is_empty() {
-                    &it.thumb
-                } else if !it.video {
-                    &it.url
-                } else {
-                    ""
-                };
-                if !tsrc.is_empty() {
-                    let rot = if it.video {
-                        0
-                    } else {
-                        m::rot_get(&media_rot, &it.url)
-                    };
-                    let _ = request_lb_image(&self.store, tsrc, 160, rot, cx);
+            // Nạp trước tối đa 1 ảnh kế tiếp ở độ phân giải gốc (`width = 0`) trùng đúng khoá `#orig`
+            // với stage chính để lật trang hiển thị sắc nét tức thì.
+            if let Some(next_it) = state.items.get(cur_i.saturating_add(1)) {
+                if !next_it.video && !next_it.url.is_empty() {
+                    let rot = m::rot_get(&s.media_rot, &next_it.url);
+                    jobs.push((next_it.url.clone(), 0, rot));
+                } else if next_it.video && !next_it.thumb.is_empty() {
+                    jobs.push((next_it.thumb.clone(), 640, 0));
                 }
             }
+            let (ws, we) = filmstrip_window(len, cur_i, FILMSTRIP_WINDOW);
+            for extra_i in [we, we.saturating_add(1), ws.saturating_sub(1)] {
+                if extra_i < len && (extra_i < ws || extra_i >= we) {
+                    let it = &state.items[extra_i];
+                    let tsrc = if !it.thumb.is_empty() {
+                        &it.thumb
+                    } else if !it.video {
+                        &it.url
+                    } else {
+                        ""
+                    };
+                    if !tsrc.is_empty() {
+                        let rot = if it.video {
+                            0
+                        } else {
+                            m::rot_get(&s.media_rot, &it.url)
+                        };
+                        jobs.push((tsrc.to_string(), 160, rot));
+                    }
+                }
+            }
+        }
+        for (src, w, rot) in jobs {
+            let _ = request_lb_image(&self.store, &src, w, rot, cx);
         }
     }
 
@@ -497,21 +569,32 @@ fn lb_tool_btn(
 
 impl Render for LightboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, pal, state_opt, media_rot) = {
+        // Giải phóng ngay GPU Texture Atlas của khung hình video cũ / ảnh HD đã bị đuổi ở MỖI nhịp render
+        // để giữ mức VRAM & RAM ổn định ở ~1–2 khung hình (< 10 MB) bất kể xem bao nhiêu video.
+        let _ = media_cache::flush_dropped_images_in_window(window, cx);
+
+        // Chỉ trích đúng mục hiện hành và lát cắt filmstrip (~15 mục), KHÔNG clone toàn bộ danh sách
+        // 1.000–3.000 LightboxItem hay HashMap media_rot ở mỗi khung hình video 30fps!
+        let (lang, pal, meta_opt) = {
             let s = self.store.read(cx);
-            (
-                s.lang(),
-                palette(&s.shell_settings.theme),
-                s.lightbox.clone(),
-                s.media_rot.clone(),
-            )
+            let meta = s.lightbox.as_ref().map(|lb| {
+                let total = lb.items.len();
+                let index = lb.index;
+                let cur = lb.current().cloned();
+                let rot = cur
+                    .as_ref()
+                    .filter(|it| !it.video)
+                    .map(|it| m::rot_get(&s.media_rot, &it.url))
+                    .unwrap_or(0);
+                (total, index, cur, rot)
+            });
+            (s.lang(), palette(&s.shell_settings.theme), meta)
         };
 
-        let Some(state) = state_opt else {
+        let Some((total, index, item_opt, rot)) = meta_opt else {
             return div().into_any_element();
         };
-        let total = state.items.len();
-        let Some(item) = state.current().cloned() else {
+        let Some(item) = item_opt else {
             self.close(cx);
             return div().into_any_element();
         };
@@ -523,9 +606,10 @@ impl Render for LightboxView {
         }
 
         // Reset zoom/pan khi chuyển sang ảnh/video khác + tự phát video trực tiếp + prefetch lân cận.
-        let slide_key = format!("{}:{}:{}", state.index, item.video, item.url);
+        let slide_key = format!("{}:{}:{}", index, item.video, item.url);
         if self.last_slide_key != slide_key {
-            self.last_slide_key = slide_key;
+            self.last_slide_key = slide_key.clone();
+            self.cached_matched_msg_idx = None;
             self.zoom = 1.0;
             self.pan_x = 0.0;
             self.pan_y = 0.0;
@@ -535,19 +619,14 @@ impl Render for LightboxView {
             } else {
                 self.stop_video();
             }
-            self.prefetch_neighbors(&state, cx);
+            let _ = media_cache::flush_dropped_images_in_window(window, cx);
+            self.prefetch_neighbors(cx);
         }
 
-        let index = state.index;
         let multi = total > 1;
         let url = item.url.clone();
         let thumb = item.thumb.clone();
         let is_video = item.video;
-        let rot = if is_video {
-            0
-        } else {
-            m::rot_get(&media_rot, &url)
-        };
         let zoom_val = self.zoom;
         let zoom_pct = (zoom_val * 100.0).round() as i32;
         let pan_x = self.pan_x;
@@ -658,18 +737,29 @@ impl Render for LightboxView {
             ));
         }
 
-        // Lưu vào Cloud
+        // Lưu vào Cloud (ưu tiên chuyển tiếp tin gốc giống chuột phải ở chat để giữ preview ảnh/video)
         let st_cloud = self.store.clone();
         let url_cloud = url.clone();
+        let tid_cloud = item.thread_id.clone();
+        let mid_cloud = item.msg_id.clone();
+        let cid_cloud = item.cli_id.clone();
         let kind_hint = if is_video { "video" } else { "image" };
         tools = tools.child(lb_tool_btn(
             "lb-save-cloud",
-            t(lang, "Lưu vào Cloud của tôi", "Save to My Cloud"),
+            t(lang, "Lưu vào My Documents", "Save to My Documents"),
             IconKind::Cloud,
             None,
             move |_, cx| {
                 let name = m::file_name_hint(kind_hint, "", &url_cloud);
-                chat_actions::save_url_to_cloud_now(st_cloud.clone(), url_cloud.clone(), name, cx);
+                chat_actions::save_media_item_to_cloud_now(
+                    st_cloud.clone(),
+                    tid_cloud.clone(),
+                    mid_cloud.clone(),
+                    cid_cloud.clone(),
+                    url_cloud.clone(),
+                    name,
+                    cx,
+                );
             },
         ));
 
@@ -1310,7 +1400,14 @@ impl Render for LightboxView {
             }
         };
 
-        // Container sân khấu hỗ trợ cuộn chuột zoom, double-click zoom 2x và kéo pan khi phóng to.
+        // Container sân khấu hỗ trợ cuộn chuột zoom, double-click zoom 2x, kéo pan và chuột phải mở menu giản lược.
+        let st_rctx = self.store.clone();
+        let rctx_url = url.clone();
+        let rctx_thumb = thumb.clone();
+        let rctx_tid = item.thread_id.clone();
+        let rctx_mid = item.msg_id.clone();
+        let rctx_cid = item.cli_id.clone();
+        let rctx_ts = item.ts;
         let stage = div()
             .id("lb-stage")
             .relative()
@@ -1321,6 +1418,44 @@ impl Render for LightboxView {
             .items_center()
             .justify_center()
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                let u = rctx_url.clone();
+                let th = rctx_thumb.clone();
+                let tid = rctx_tid.clone();
+                let mid = rctx_mid.clone();
+                let cid = rctx_cid.clone();
+                st_rctx.update(cx, |s, cx| {
+                    let eff_tid = if tid.is_empty() {
+                        s.active.clone().unwrap_or_default()
+                    } else {
+                        tid
+                    };
+                    s.side_ctx = Some(SideCtxMenu {
+                        target: SideCtxTarget::MediaItem {
+                            kind: if is_video {
+                                SideMediaKind::Video
+                            } else {
+                                SideMediaKind::Photo
+                            },
+                            url: u,
+                            thumb: th,
+                            title: String::new(),
+                            local_path: String::new(),
+                            thread_id: eff_tid,
+                            msg_id: mid,
+                            cli_id: cid,
+                            ts: rctx_ts,
+                            from_lightbox: true,
+                        },
+                        x,
+                        y,
+                    });
+                    cx.notify();
+                });
+            })
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
                 if is_video {
                     return;
@@ -1471,37 +1606,58 @@ impl Render for LightboxView {
         }
 
         // --- Thanh cảm xúc dùng chung (pill tổng số + nút thả nhanh + mở popup chung đồng bộ realtime) ---
-        let matched_msg: Option<(usize, api::Message)> = {
+        // Dùng chỉ mục đệm O(1) theo `slide_key` để tránh quét tuyến tính `s.messages` 30 lần/giây khi phát video.
+        let matched_msg: Option<(usize, api::Message)> = if vid_fs {
+            None
+        } else {
+            let matches_item = |msg: &api::Message| -> bool {
+                if (!item.msg_id.is_empty() && msg.id == item.msg_id)
+                    || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
+                {
+                    return true;
+                }
+                msg.attachment.as_ref().is_some_and(|a| {
+                    (!item.url.is_empty()
+                        && (a.url == item.url || a.href == item.url || a.thumb == item.url))
+                        || (!item.thumb.is_empty()
+                            && (a.thumb == item.thumb || a.url == item.thumb))
+                })
+            };
             let s = self.store.read(cx);
-            let mut found = None;
-            if !item.msg_id.is_empty() || !item.cli_id.is_empty() {
-                found = s
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .find(|(_, msg)| {
-                        (!item.msg_id.is_empty() && msg.id == item.msg_id)
-                            || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
-                    })
-                    .map(|(i, msg)| (i, msg.clone()));
-            }
-            if found.is_none() {
-                found = s
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, msg)| {
-                        msg.attachment.as_ref().is_some_and(|a| {
-                            (!item.url.is_empty()
-                                && (a.url == item.url || a.href == item.url || a.thumb == item.url))
-                                || (!item.thumb.is_empty()
-                                    && (a.thumb == item.thumb || a.url == item.thumb))
+            let cached_idx = self
+                .cached_matched_msg_idx
+                .as_ref()
+                .filter(|(k, _)| k == &self.last_slide_key)
+                .map(|(_, idx)| *idx);
+            let resolved_idx = match cached_idx {
+                Some(Some(i)) if s.messages.get(i).is_some_and(matches_item) => Some(i),
+                Some(None) => None,
+                _ => {
+                    let found_idx = if !item.msg_id.is_empty() || !item.cli_id.is_empty() {
+                        s.messages.iter().position(|msg| {
+                            (!item.msg_id.is_empty() && msg.id == item.msg_id)
+                                || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
                         })
-                    })
-                    .map(|(i, msg)| (i, msg.clone()));
-            }
-            found
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        s.messages.iter().rposition(|msg| {
+                            msg.attachment.as_ref().is_some_and(|a| {
+                                (!item.url.is_empty()
+                                    && (a.url == item.url
+                                        || a.href == item.url
+                                        || a.thumb == item.url))
+                                    || (!item.thumb.is_empty()
+                                        && (a.thumb == item.thumb || a.url == item.thumb))
+                            })
+                        })
+                    });
+                    self.cached_matched_msg_idx = Some((self.last_slide_key.clone(), found_idx));
+                    found_idx
+                }
+            };
+            resolved_idx.and_then(|i| s.messages.get(i).map(|msg| (i, msg.clone())))
         };
 
         if !vid_fs {
@@ -1676,23 +1832,38 @@ impl Render for LightboxView {
                 );
             }
 
-            for i in win_start..win_end {
-                let it = &state.items[i];
+            let filmstrip_entries: Vec<(usize, bool, String, u32)> = {
+                let s = self.store.read(cx);
+                if let Some(lb) = s.lightbox.as_ref() {
+                    let end = win_end.min(lb.items.len());
+                    let start = win_start.min(end);
+                    (start..end)
+                        .map(|i| {
+                            let it = &lb.items[i];
+                            let thumb_rot = if it.video {
+                                0
+                            } else {
+                                m::rot_get(&s.media_rot, &it.url)
+                            };
+                            let thumb_src = if !it.thumb.is_empty() {
+                                it.thumb.clone()
+                            } else if !it.video {
+                                it.url.clone()
+                            } else {
+                                String::new()
+                            };
+                            (i, it.video, thumb_src, thumb_rot)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+
+            for (i, is_vid_item, thumb_src, thumb_rot) in filmstrip_entries {
                 let active = i == index;
-                let thumb_rot = if it.video {
-                    0
-                } else {
-                    m::rot_get(&media_rot, &it.url)
-                };
-                let thumb_src = if !it.thumb.is_empty() {
-                    it.thumb.as_str()
-                } else if !it.video {
-                    it.url.as_str()
-                } else {
-                    ""
-                };
                 let thumb_img = if !thumb_src.is_empty() {
-                    request_lb_image(&self.store, thumb_src, 160, thumb_rot, cx)
+                    request_lb_image(&self.store, &thumb_src, 160, thumb_rot, cx)
                 } else {
                     None
                 };
@@ -1731,7 +1902,7 @@ impl Render for LightboxView {
                     );
                 } else {
                     cell = cell.child(icon(
-                        if it.video {
+                        if is_vid_item {
                             IconKind::Play
                         } else {
                             IconKind::Image
@@ -1741,7 +1912,7 @@ impl Render for LightboxView {
                     ));
                 }
 
-                if it.video {
+                if is_vid_item {
                     cell = cell.child(
                         div()
                             .absolute()

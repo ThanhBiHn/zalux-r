@@ -363,6 +363,10 @@ pub fn call_engine_redact(v: &mut Value) {
     }
 }
 
+pub(crate) fn log_call(core: &AppCore, msg: impl AsRef<str>) {
+    log(core, msg);
+}
+
 fn log(core: &AppCore, msg: impl AsRef<str>) {
     use std::io::Write;
     let line = format!("[{}] {}\n", now_ms() % 1_000_000, msg.as_ref());
@@ -2888,20 +2892,28 @@ async fn media_loop(
     // Luôn khởi tạo sẵn `video_out` (idle 0% CPU khi chưa có gói video) để nếu người dùng hoặc
     // đối phương nâng cấp từ cuộc gọi thoại → video giữa chừng thì giải mã & hiện hình ngay tức thì.
     let video_out = call_video::start_video_pipe(core.clone(), call_id, stop.clone());
+    let vid_rx_pkts = Arc::new(AtomicU64::new(0));
+    let vid_rx_frames = Arc::new(AtomicU64::new(0));
+    let vid_rx_keys = Arc::new(AtomicU64::new(0));
     if video {
-        log(&core, format!("video: LiveVideoDecoder bật, cam_on={cam_on}"));
+        log(&core, format!("video: pipe bật (cam_on={cam_on})"));
     }
     {
         let transport = transport.clone();
         let stop = stop.clone();
         let incoming = audio.incoming.clone();
         let recvd = recvd.clone();
+        let vid_rx_pkts = vid_rx_pkts.clone();
+        let vid_rx_frames = vid_rx_frames.clone();
+        let vid_rx_keys = vid_rx_keys.clone();
         let relay_in = relay.clone();
         let peer_ended = peer_ended.clone();
         let core_rx = core.clone();
         let peer_vid_rx = peer_video_expected.clone();
         let reset_asm_rx = reset_video_asm.clone();
         let mut asm = H264Assembler::default();
+        let mut logged_first_vid_pkt = false;
+        let mut logged_first_vid_frame = false;
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if relay_in.take_peer_ended() {
@@ -2938,12 +2950,38 @@ async fn media_loop(
                         let _ = incoming.try_send((ext_seq, pkt.payload));
                     }
                     PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM => {
+                        let pt = pkt.payload_type;
+                        let pkt_len = pkt.payload.len();
+                        vid_rx_pkts.fetch_add(1, Ordering::Relaxed);
+                        if !logged_first_vid_pkt {
+                            logged_first_vid_pkt = true;
+                            log(
+                                &core_rx,
+                                format!("video rx: first RTP pkt pt={pt} len={pkt_len}"),
+                            );
+                        }
                         let (frames, gap) = asm.push(pkt, roc);
                         if gap {
                             transport.send_pli();
                         }
                         if let Some(tx) = &video_out {
                             for f in frames {
+                                vid_rx_frames.fetch_add(1, Ordering::Relaxed);
+                                if f.key {
+                                    vid_rx_keys.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if !logged_first_vid_frame {
+                                    logged_first_vid_frame = true;
+                                    log(
+                                        &core_rx,
+                                        format!(
+                                            "video rx: first AU codec={} bytes={} key={}",
+                                            if f.hevc { "hevc" } else { "h264" },
+                                            f.annexb.len(),
+                                            f.key
+                                        ),
+                                    );
+                                }
                                 if tx.try_send((f.annexb, f.hevc)).is_err() {
                                     // Kênh decode đầy làm rơi delta frame → xin ngay keyframe IDR mới.
                                     transport.send_pli();
@@ -3003,11 +3041,14 @@ async fn media_loop(
                     log(
                         &core,
                         format!(
-                            "media {}s sent={} recv={} peer_rx={} p2p={:?} {} {}",
+                            "media {}s sent={} recv={} peer_rx={} vid_rx={}/{}/{} p2p={:?} {} {}",
                             secs,
                             sent.load(Ordering::Relaxed),
                             recvd.load(Ordering::Relaxed),
                             relay.peer_rx_packets(),
+                            vid_rx_pkts.load(Ordering::Relaxed),
+                            vid_rx_frames.load(Ordering::Relaxed),
+                            vid_rx_keys.load(Ordering::Relaxed),
                             relay.p2p_peer(),
                             relay.rx_kind_summary(),
                             transport.rx_diag_summary(),

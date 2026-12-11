@@ -90,9 +90,25 @@ pub struct SyncMessage {
     pub meta: Option<MetaData>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Mention {
+    pub uid: String,
+    pub pos: i32,
+    pub len: i32,
+    pub mention_type: i32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reference {
+    pub ref_type: i32,
+    pub data: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MetaData {
     pub attaches: Vec<Attach>,
+    pub mentions: Vec<Mention>,
+    pub reference: Option<Reference>,
     pub quote: Option<Quote>,
     pub property: Option<Properties>,
     pub ttl: Option<u64>,
@@ -196,9 +212,41 @@ fn parse_meta(b: &[u8]) -> Result<MetaData> {
         let key = r.varint()?;
         match (key >> 3, key & 7) {
             (1, 2) => out.attaches.push(parse_attach(r.bytes()?)?),
+            (2, 2) => out.mentions.push(parse_mention(r.bytes()?)?),
+            (3, 2) => out.reference = Some(parse_reference(r.bytes()?)?),
             (4, 2) => out.quote = Some(parse_quote(r.bytes()?)?),
             (5, 2) => out.property = Some(parse_properties(r.bytes()?)?),
             (6, 0) => out.ttl = Some(r.varint()?),
+            (_, w) => r.skip(w)?,
+        }
+    }
+    Ok(out)
+}
+
+fn parse_mention(b: &[u8]) -> Result<Mention> {
+    let mut out = Mention::default();
+    let mut r = Reader::new(b);
+    while !r.done() {
+        let key = r.varint()?;
+        match (key >> 3, key & 7) {
+            (1, 2) => out.uid = string(r.bytes()?),
+            (2, 0) => out.pos = r.varint()? as i32,
+            (3, 0) => out.len = r.varint()? as i32,
+            (4, 0) => out.mention_type = r.varint()? as i32,
+            (_, w) => r.skip(w)?,
+        }
+    }
+    Ok(out)
+}
+
+fn parse_reference(b: &[u8]) -> Result<Reference> {
+    let mut out = Reference::default();
+    let mut r = Reader::new(b);
+    while !r.done() {
+        let key = r.varint()?;
+        match (key >> 3, key & 7) {
+            (1, 0) => out.ref_type = r.varint()? as i32,
+            (2, 2) => out.data = string(r.bytes()?),
             (_, w) => r.skip(w)?,
         }
     }
@@ -316,4 +364,71 @@ fn parse_conversation(b: &[u8]) -> Result<Conversation> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_len(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+        push_varint(out, (field << 3) | 2);
+        push_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+
+    fn push_int(out: &mut Vec<u8>, field: u64, val: u64) {
+        push_varint(out, field << 3);
+        push_varint(out, val);
+    }
+
+    #[test]
+    fn parse_meta_decodes_mentions_and_reference_fields() {
+        let mut mention = Vec::new();
+        push_len(&mut mention, 1, b"GID_TEST_USER");
+        push_int(&mut mention, 2, 5);
+        push_int(&mut mention, 3, 4);
+        push_int(&mut mention, 4, 1);
+
+        let mut reference = Vec::new();
+        push_int(&mut reference, 1, 2);
+        push_len(&mut reference, 2, br#"{"ref":"ok"}"#);
+
+        let mut meta = Vec::new();
+        push_len(&mut meta, 2, &mention);
+        push_len(&mut meta, 3, &reference);
+        push_int(&mut meta, 6, 3600);
+
+        let parsed = parse_meta(&meta).expect("parse_meta");
+        assert_eq!(
+            parsed.mentions,
+            vec![Mention {
+                uid: "GID_TEST_USER".into(),
+                pos: 5,
+                len: 4,
+                mention_type: 1,
+            }]
+        );
+        assert_eq!(
+            parsed.reference,
+            Some(Reference {
+                ref_type: 2,
+                data: r#"{"ref":"ok"}"#.into(),
+            })
+        );
+        assert_eq!(parsed.ttl, Some(3600));
+    }
 }

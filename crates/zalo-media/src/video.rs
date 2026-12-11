@@ -102,6 +102,50 @@ pub fn resolve_media_tool(name: &str) -> std::path::PathBuf {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(&file_name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        // Fallback các vị trí cài đặt phổ biến trên Windows (WinGet / Chocolatey / Scoop / C:\ffmpeg)
+        // phòng trường hợp tiến trình GUI khởi chạy từ shortcut chưa cập nhật PATH mới.
+        let mut extra_dirs: Vec<std::path::PathBuf> = vec![
+            std::path::PathBuf::from(r"C:\ProgramData\chocolatey\bin"),
+            std::path::PathBuf::from(r"C:\ffmpeg\bin"),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local_p = std::path::PathBuf::from(local);
+            extra_dirs.push(local_p.join(r"Microsoft\WinGet\Links"));
+            let pkgs = local_p.join(r"Microsoft\WinGet\Packages");
+            if let Ok(rd) = std::fs::read_dir(&pkgs) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains("ffmpeg"))
+                    {
+                        if let Ok(sub) = std::fs::read_dir(&p) {
+                            for s in sub.flatten() {
+                                extra_dirs.push(s.path().join("bin"));
+                            }
+                        }
+                        extra_dirs.push(p.join("bin"));
+                    }
+                }
+            }
+        }
+        for dir in extra_dirs {
+            let cand = dir.join(&file_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
     std::path::PathBuf::from(name)
 }
 

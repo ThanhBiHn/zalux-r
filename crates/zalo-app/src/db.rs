@@ -1467,6 +1467,115 @@ impl Db {
         }
     }
 
+    /// Tạm gỡ trigger FTS5 sống (`messages_ai/ad/au`) khi bắt đầu đồng bộ hàng loạt nhiều tin
+    /// (đặc biệt trên DB mới xoá sạch `msg_count <= 5.000` vốn có trigger bật sẵn), giữ lại
+    /// `fts5_cursor_id = MAX(id)` + trigger bảo vệ vùng cũ rồi để `resume_fts5_after_bulk_sync`
+    /// backfill nền nhẹ sau khi sync hoàn tất.
+    pub fn pause_fts5_for_bulk_sync(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.fts_ready.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut conn) = self.lock() else {
+            return;
+        };
+        if !load_fts_ready_from_conn(&conn) {
+            self.fts_ready.store(false, Ordering::Release);
+            return;
+        }
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return;
+        };
+        let max_id: i64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))
+            .unwrap_or(0);
+        if tx.execute_batch(FTS5_DROP_MAIN_TRIGGERS_DDL).is_err() {
+            return;
+        }
+        if tx
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('fts5_cursor_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![max_id.to_string()],
+            )
+            .is_err()
+        {
+            return;
+        }
+        if tx
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('fts5_ready_v2', '0')
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                [],
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = tx.execute_batch(FTS5_CREATE_BG_TRIGGERS_DDL);
+        if tx.commit().is_ok() {
+            self.fts_ready.store(false, Ordering::Release);
+        }
+    }
+
+    /// Chạy `ANALYZE` + `PRAGMA optimize` rồi khôi phục FTS5 nền sau khi đồng bộ kết thúc/huỷ.
+    pub fn resume_fts5_after_bulk_sync(&self) {
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute_batch("ANALYZE; PRAGMA optimize;");
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('analyzed_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        }
+        self.backfill_fts5_background();
+    }
+
+    /// Tìm `(msg_type, text, content)` của một tin nhắn theo `msg_id` hoặc `cli_msg_id`
+    /// trong đúng hội thoại (dùng index O(log N) `idx_messages_msgid_only` / `idx_messages_climid_only`).
+    pub fn find_message_raw_by_id(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Option<(String, String, String)> {
+        let tid = thread_id.trim();
+        let mid = msg_id.trim();
+        let cid = cli_msg_id.trim();
+        if tid.is_empty() || (mid.is_empty() && cid.is_empty()) {
+            return None;
+        }
+        self.with_read(|conn| {
+            if !mid.is_empty() && mid != "0" {
+                if let Ok(row) = conn.query_row(
+                    "SELECT COALESCE(msg_type,''), COALESCE(text,''), COALESCE(content,'')
+                     FROM messages
+                     WHERE msg_id = ?1 AND msg_id IS NOT NULL AND +thread_id = ?2
+                     LIMIT 1",
+                    rusqlite::params![mid, tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ) {
+                    return Some(row);
+                }
+            }
+            if !cid.is_empty() && cid != "0" {
+                if let Ok(row) = conn.query_row(
+                    "SELECT COALESCE(msg_type,''), COALESCE(text,''), COALESCE(content,'')
+                     FROM messages
+                     WHERE cli_msg_id = ?1 AND cli_msg_id IS NOT NULL AND +thread_id = ?2
+                     LIMIT 1",
+                    rusqlite::params![cid, tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ) {
+                    return Some(row);
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Lưu trọn một partition tin nhắn đồng bộ (lên tới 2.000 tin) trong **1 transaction duy nhất**
     /// với `HashSet` tra trùng trong RAM + prepared `INSERT`, tránh 2.000 `fsync()` rời rạc.
     pub fn save_sync_partition_batch(
@@ -1643,16 +1752,21 @@ impl Db {
                 ) else {
                     break;
                 };
+                // Ép SQLite LUÔN dùng `idx_messages_msgid_only` / `idx_messages_climid_only` (O(log N))
+                // kể cả khi DB vừa xoá sạch và `sqlite_stat1` đang trống:
+                // - `col IS NOT NULL` khớp điều kiện partial index với tham số bind `?1`.
+                // - `+thread_id = ?2` (unary `+`) chặn Query Planner chọn nhầm `idx_messages_thread_ts_id`
+                //   vốn gây quét O(M) toàn bộ hội thoại lớn trên mỗi tin nhắn (O(N²) khi sync).
                 let mut chk_mid = tx
                     .prepare_cached(
                         "SELECT id, COALESCE(msg_type,''), COALESCE(content,'')
-                         FROM messages WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
+                         FROM messages WHERE msg_id = ?1 AND msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
                     )
                     .ok();
                 let mut chk_cid = tx
                     .prepare_cached(
                         "SELECT id, COALESCE(msg_type,''), COALESCE(content,'')
-                         FROM messages WHERE cli_msg_id = ?1 AND thread_id = ?2 LIMIT 1",
+                         FROM messages WHERE cli_msg_id = ?1 AND cli_msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
                     )
                     .ok();
                 let mut backfill_existing = tx
@@ -1936,7 +2050,8 @@ impl Db {
             }
             drop(conn);
             if !is_last {
-                std::thread::yield_now();
+                // Nhường ngắn 2ms giữa các sub-chunk 500 dòng để luồng đọc UI không bị nghẽn khi sync nền.
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
         total_inserted
@@ -3436,7 +3551,8 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 for k in &ram_deleted {
                     deleted.insert(k.clone());
                 }
-                let names = user_names_from_conn(conn);
+                let mut name_cache: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
                 let (max_seen_id, max_deliver_id): (i64, i64) = conn
                     .query_row(
                         "SELECT COALESCE(MAX(seen_msg_id), 0), COALESCE(MAX(deliver_msg_id), 0)
@@ -3597,19 +3713,25 @@ fn merge_call_content(old: &str, new: &str) -> String {
 
                     // [CRIT-04]: KHÔNG GỌI `UPDATE` trên `read_conn` (`query_only = ON`)!
                     // Gom `(row_id, json_str)` để ghi hàng loạt trên `self.lock()` ngay sau khi nhả `read_conn`.
-                    let cur_rx_empty = reactions_val
+                    let cur_rx_total: usize = reactions_val
                         .as_object()
-                        .map(|m| m.is_empty())
-                        .unwrap_or(true);
-                    if cur_rx_empty
-                        && raw.msg_type != "chat.undo"
+                        .map(|m| {
+                            m.values()
+                                .filter_map(|v| v.as_array())
+                                .map(|a| a.len())
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    if raw.msg_type != "chat.undo"
                         && raw.msg_type != "recall"
                         && (!raw.msg_id.is_empty() || !raw.cli_msg_id.is_empty())
                     {
                         if let Some(rebuilt) =
                             Self::recompute_reactions_from_ledger(conn, &raw.msg_id, &raw.cli_msg_id)
                         {
-                            if !rebuilt.is_empty() {
+                            let ledger_total: usize = rebuilt.values().map(|v| v.len()).sum();
+                            if ledger_total > 0 && (cur_rx_total == 0 || ledger_total > cur_rx_total)
+                            {
                                 let json_str = serde_json::to_string(&rebuilt)
                                     .unwrap_or_else(|_| "{}".into());
                                 if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
@@ -3629,10 +3751,23 @@ fn merge_call_content(old: &str, new: &str) -> String {
                                 if uid.is_empty() || reaction_users.contains_key(uid) {
                                     continue;
                                 }
-                                reaction_users.insert(
-                                    uid.to_string(),
-                                    Value::String(names.get(uid).cloned().unwrap_or_default()),
-                                );
+                                let uname = name_cache
+                                    .entry(uid.to_string())
+                                    .or_insert_with(|| {
+                                        conn.prepare_cached(
+                                            "SELECT name FROM user_names WHERE uid = ?1 LIMIT 1",
+                                        )
+                                        .ok()
+                                        .and_then(|mut s| {
+                                            s.query_row(rusqlite::params![uid], |r| {
+                                                r.get::<_, String>(0)
+                                            })
+                                            .ok()
+                                        })
+                                        .unwrap_or_default()
+                                    })
+                                    .clone();
+                                reaction_users.insert(uid.to_string(), Value::String(uname));
                             }
                         }
                     }
@@ -4228,6 +4363,101 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
         }
         Some(map)
+    }
+
+    /// Ghép lại toàn bộ cảm xúc từ sổ cái `reaction_actions` sang bảng `messages` sau khi đồng bộ
+    /// lịch sử hoàn tất (xử lý trường hợp queue `610/611` về trước khi `transfer-sync-v2` ghi xong
+    /// tin nhắn, nên `messages.reactions` đang trống hoặc thiếu lượt đếm).
+    pub fn backfill_reactions_from_ledger(&self) -> usize {
+        let targets: Vec<(String, String)> = self
+            .with_read(|conn| {
+                let mut out = Vec::new();
+                if let Ok(mut st) = conn.prepare_cached(
+                    "SELECT DISTINCT COALESCE(msg_id,''), COALESCE(cli_msg_id,'')
+                     FROM reaction_actions",
+                ) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for pair in rows.flatten() {
+                            if !pair.0.is_empty() || !pair.1.is_empty() {
+                                out.push(pair);
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return 0;
+        }
+        let mut updated: usize = 0;
+        for chunk in targets.chunks(250) {
+            let Ok(mut conn) = self.lock() else {
+                break;
+            };
+            let Ok(tx) =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            else {
+                break;
+            };
+            for (mid, cid) in chunk {
+                let Some(map) = Self::recompute_reactions_from_ledger(&tx, mid, cid) else {
+                    continue;
+                };
+                if map.is_empty() {
+                    continue;
+                }
+                let row_ids = find_message_rowids_by_ids(&tx, mid, cid);
+                if row_ids.is_empty() {
+                    continue;
+                }
+                let ledger_total: usize = map.values().map(|v| v.len()).sum();
+                let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+                for row_id in row_ids {
+                    let existing: Option<(String, Option<String>)> = tx
+                        .prepare_cached(
+                            "SELECT COALESCE(msg_type,''), reactions FROM messages WHERE id = ?1",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_row(rusqlite::params![row_id], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                            })
+                            .ok()
+                        });
+                    let Some((mtype, cur_raw)) = existing else {
+                        continue;
+                    };
+                    if mtype == "chat.undo" || mtype == "recall" {
+                        continue;
+                    }
+                    let cur_total: usize = cur_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.as_object().cloned())
+                        .map(|m| {
+                            m.values()
+                                .filter_map(|v| v.as_array())
+                                .map(|a| a.len())
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    if cur_total == 0 || ledger_total > cur_total {
+                        if let Ok(mut upd) =
+                            tx.prepare_cached("UPDATE messages SET reactions = ?1 WHERE id = ?2")
+                        {
+                            if upd.execute(rusqlite::params![json, row_id]).is_ok() {
+                                updated += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.commit();
+        }
+        updated
     }
 
     /// Cập nhật reaction có chống trùng `action_id` bền vững trên SQLite:
@@ -10659,5 +10889,104 @@ mod tests {
         let cld = rows.iter().find(|r| r.id == "999000111").expect("cloud row");
         assert_eq!(cld.name, "Cloud của tôi");
         assert_eq!(cld.conv_type, "cloud");
+    }
+
+    #[test]
+    fn sync_dedupe_queries_always_use_msgid_indexes_without_analyze() {
+        let dir = TempDir::new("sync_eqp_no_analyze");
+        let db = Db::open(&dir.0).expect("open");
+        // DB mới tinh (0 dòng, chưa hề chạy ANALYZE / sqlite_stat1 trống) — vẫn phải chọn
+        // `idx_messages_msgid_only` và `idx_messages_climid_only`, TUYỆT ĐỐI không quét `thread_id`.
+        let plans = db
+            .with_read(|conn| {
+                let mut out = Vec::new();
+                for sql in [
+                    "EXPLAIN QUERY PLAN SELECT id, COALESCE(msg_type,''), COALESCE(content,'') FROM messages WHERE msg_id = ?1 AND msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
+                    "EXPLAIN QUERY PLAN SELECT id, COALESCE(msg_type,''), COALESCE(content,'') FROM messages WHERE cli_msg_id = ?1 AND cli_msg_id IS NOT NULL AND +thread_id = ?2 LIMIT 1",
+                ] {
+                    let mut st = conn.prepare(sql).expect("prep");
+                    let rows: Vec<String> = st
+                        .query_map(rusqlite::params!["12345", "t1"], |r| r.get::<_, String>(3))
+                        .expect("map")
+                        .flatten()
+                        .collect();
+                    out.push(rows.join(" | "));
+                }
+                out
+            })
+            .expect("plans");
+        assert!(
+            plans[0].contains("idx_messages_msgid_only") && !plans[0].contains("idx_messages_thread_ts_id"),
+            "chk_mid phải dùng idx_messages_msgid_only kể cả khi sqlite_stat1 trống, nhận được: {}",
+            plans[0]
+        );
+        assert!(
+            plans[1].contains("idx_messages_climid_only") && !plans[1].contains("idx_messages_thread_ts_id"),
+            "chk_cid phải dùng idx_messages_climid_only kể cả khi sqlite_stat1 trống, nhận được: {}",
+            plans[1]
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_fts5_for_bulk_sync_reindexes_cleanly() {
+        let dir = TempDir::new("bulk_sync_fts_pause");
+        let db = Db::open(&dir.0).expect("open");
+        assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("1"));
+        db.pause_fts5_for_bulk_sync();
+        assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("0"));
+        let batch = vec![SyncMsgRow {
+            direction: "in".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "Tài liệu dự án Zalux tốc độ cao".into(),
+            ts: 1_700_000_000_000,
+            msg_id: Some("m-fts-1".into()),
+            cli_msg_id: Some("c-fts-1".into()),
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        assert_eq!(db.save_sync_partition_batch("t1", &batch, None), 1);
+        assert!(db.run_fts5_backfill_step(100).expect("backfill step"));
+        assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("1"));
+        let hits = db.search_messages(Some("t1"), "Zalux", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn backfill_reactions_from_ledger_restores_reactions_arriving_before_sync() {
+        let dir = TempDir::new("backfill_reactions_ledger");
+        let db = Db::open(&dir.0).expect("open");
+
+        // 1) Queue 610/611 về trước lúc sync ghi tin nhắn -> lưu vào sổ cái `reaction_actions`.
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9001", "/-heart", "u1", false));
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9002", "/-heart", "u2", false));
+        assert!(db.apply_reaction_ids_action("m-rx-1", "c-rx-1", "9003", "/-strong", "u3", false));
+
+        // 2) Sau đó `transfer-sync-v2` mới ghi tin nhắn với `reactions = NULL`.
+        let batch = vec![SyncMsgRow {
+            direction: "them".into(),
+            sender: "An".into(),
+            sender_uid: "u1".into(),
+            text: "Tin cũ có 3 cảm xúc".into(),
+            ts: 1_700_000_123_000,
+            msg_id: Some("m-rx-1".into()),
+            cli_msg_id: Some("c-rx-1".into()),
+            msg_type: "webchat".into(),
+            content: String::new(),
+            recall_ids: Vec::new(),
+            delete_ids: Vec::new(),
+        }];
+        assert_eq!(db.save_sync_partition_batch("g1", &batch, None), 1);
+
+        // 3) Hậu kỳ sync gọi backfill -> phải ghép đủ 3 lượt thả cảm xúc vào `messages.reactions`.
+        let fixed = db.backfill_reactions_from_ledger();
+        assert_eq!(fixed, 1);
+
+        let hist = db.history("g1", None, None, 10).expect("history");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["reactions"]["/-heart"].as_array().unwrap().len(), 2);
+        assert_eq!(hist[0]["reactions"]["/-strong"].as_array().unwrap().len(), 1);
     }
 }

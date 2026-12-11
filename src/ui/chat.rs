@@ -70,7 +70,7 @@ pub struct ChatPaneView {
     prev_has_older: bool,
     prev_first_msg_id: String,
     /// Bộ nhớ đệm danh sách mục đã gộp (`build_rows`) để tránh tính lại mỗi frame khi cuộn 120Hz+.
-    cached_entries_key: (String, usize, String, String, bool, bool, bool, Option<(i64, i64)>),
+    cached_entries_key: (String, usize, u64, String, String, bool, bool, bool, Option<(i64, i64)>),
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
@@ -244,7 +244,7 @@ impl ChatPaneView {
             prev_entry_count: 0,
             prev_has_older: false,
             prev_first_msg_id: String::new(),
-            cached_entries_key: (String::new(), 0, String::new(), String::new(), false, false, false, None),
+            cached_entries_key: (String::new(), 0, 0, String::new(), String::new(), false, false, false, None),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
             _subscriptions: subscriptions,
@@ -265,18 +265,22 @@ impl ChatPaneView {
             self.prev_entry_count = 0;
             self.prev_has_older = false;
             self.prev_first_msg_id.clear();
-            self.chat_search_input.update(cx, |inp, cx| {
-                inp.set_value("", window, cx);
-            });
+            if !self.chat_search_input.read(cx).value().is_empty() {
+                self.chat_search_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                });
+            }
         }
         if search_open && !self.last_search_open {
             let fh = self.chat_search_input.focus_handle(cx);
             window.focus(&fh, cx);
         } else if !search_open && self.last_search_open {
             self.search_list_open = false;
-            self.chat_search_input.update(cx, |inp, cx| {
-                inp.set_value("", window, cx);
-            });
+            if !self.chat_search_input.read(cx).value().is_empty() {
+                self.chat_search_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                });
+            }
         }
         self.last_search_open = search_open;
         thread_switched
@@ -406,16 +410,19 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let last_msg_id = {
+        let (last_msg_id, messages_rev) = {
             let s = self.store.read(cx);
-            s.messages
+            let lid = s
+                .messages
                 .last()
-                .map(|m| format!("{}:{}:{}:{}", m.id, m.cli_id, m.ts, m.kind))
-                .unwrap_or_default()
+                .map(|m| format!("{}:{}:{}:{}:{}", m.id, m.cli_id, m.ts, m.kind, m.pending))
+                .unwrap_or_default();
+            (lid, s.messages_rev)
         };
         let cache_key = (
             tid.clone(),
             msg_count,
+            messages_rev,
             first_msg_id.clone(),
             last_msg_id,
             is_group,
@@ -423,7 +430,8 @@ impl ChatPaneView {
             loading_chat,
             upload_pair,
         );
-        if self.cached_entries_key != cache_key {
+        let entries_rebuilt = self.cached_entries_key != cache_key;
+        if entries_rebuilt {
             let rows = {
                 let s = self.store.read(cx);
                 build_rows(&s.messages, is_group)
@@ -519,6 +527,15 @@ impl ChatPaneView {
                 self.list_state.splice(tail_start..old_len, new_tail);
             } else {
                 self.list_state.splice(total_entries..old_len, 0);
+            }
+        } else if entries_rebuilt && old_len > 0 {
+            // Cùng số lượng dòng nhưng nội dung/thứ tự tin nhắn đổi (vd pending -> real ID,
+            // hoặc đồng bộ tin mới thay chỗ): ép `ListState` vẽ lại ngay để không bị kẹt frame cũ.
+            let was_following = self.list_state.is_following_tail();
+            self.list_state.splice(0..old_len, total_entries);
+            if was_following {
+                self.list_state.set_follow_mode(FollowMode::Tail);
+                self.list_state.scroll_to_end();
             }
         }
         self.prev_entry_count = total_entries;

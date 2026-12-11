@@ -356,6 +356,8 @@ pub struct MediaPhoto {
     pub href: String,
     pub kind: String,
     pub ts: i64,
+    pub msg_id: String,
+    pub cli_id: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -368,6 +370,8 @@ pub struct MediaFile {
     pub ext: String,
     pub synced: bool,
     pub local_path: String,
+    pub msg_id: String,
+    pub cli_id: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -377,6 +381,8 @@ pub struct MediaLink {
     pub host: String,
     pub thumb: String,
     pub ts: i64,
+    pub msg_id: String,
+    pub cli_id: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -1307,7 +1313,7 @@ fn quote_fallback_for_media_type(cli_msg_type: i64, media_type: &str) -> &'stati
             "chat.contact" | "chat.vcard" | "contact" => "[Danh thiếp]",
             "chat.recommended" | "chat.link" | "link" => "[Liên kết]",
             "chat.location" | "chat.location.new" | "location" => "[Vị trí]",
-            "chat.video" | "chat.video.msg" | "video" => "[Video]",
+            "chat.video" | "chat.video.msg" | "chat.video.live.msg" | "video" => "[Video]",
             "share.file" | "chat.file" | "file" => "[Tệp]",
             "chat.gif" | "gif" => "[GIF]",
             "chat.webcontent" | "chat.webcontent.v2" => "[Nội dung chia sẻ]",
@@ -1541,8 +1547,8 @@ pub fn message_from_row(v: &Value) -> Message {
     }
 
     match kind.as_str() {
-        "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video" => {
-            let thumb = str_of(&c, "thumb");
+        "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video" | "chat.video.live.msg" => {
+            let mut thumb = str_of(&c, "thumb");
             let is_photo = matches!(kind.as_str(), "chat.photo" | "chat.doodle");
             let params_obj: Option<Value> = match c.get("params") {
                 Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
@@ -1557,6 +1563,12 @@ pub fn message_from_row(v: &Value) -> Message {
                     .unwrap_or("")
                     .to_string()
             };
+            if thumb.is_empty() {
+                thumb = pick_http(params_obj.as_ref(), "thumb");
+                if thumb.is_empty() {
+                    thumb = pick_http(params_obj.as_ref(), "thumbUrl");
+                }
+            }
             // Với ảnh (`chat.photo`/`chat.doodle`): ưu tiên URL HD gốc (`hdUrl` / `params.hd` /
             // `oriUrl` / `rawUrl`) trước `href` để Lightbox & Tải về luôn nhận ảnh sắc nét nhất
             // (tránh tải nhầm bản nén `f20-zpc` khi đã có bản HD `b-f11-zpc`).
@@ -1591,6 +1603,18 @@ pub fn message_from_row(v: &Value) -> Message {
                 }
                 if h.is_empty() {
                     h = str_of(&c, "rawUrl");
+                }
+                if h.is_empty() {
+                    h = pick_http(params_obj.as_ref(), "fileUrl");
+                }
+                if h.is_empty() {
+                    h = pick_http(params_obj.as_ref(), "videoUrl");
+                }
+                if h.is_empty() {
+                    h = pick_http(params_obj.as_ref(), "href");
+                }
+                if h.is_empty() {
+                    h = pick_http(params_obj.as_ref(), "url");
                 }
                 h
             };
@@ -1639,7 +1663,7 @@ pub fn message_from_row(v: &Value) -> Message {
             attachment = Some(Attachment {
                 kind: if is_gif {
                     "gif".into()
-                } else if kind == "chat.video.msg" || kind == "chat.video" {
+                } else if matches!(kind.as_str(), "chat.video.msg" | "chat.video" | "chat.video.live.msg") {
                     "video".into()
                 } else {
                     "image".into()
@@ -2195,8 +2219,21 @@ pub fn seed_user_mini(uid: &str, global: &str, name: &str, avatar: &str) {
         return;
     }
     if let Ok(mut map) = user_mini_cache().lock() {
-        if map.len() >= 1024 {
-            map.clear();
+        if map.len() >= 4096 {
+            // Tránh xoá trắng toàn bộ cache gây nhấp nháy avatar hàng loạt khi có nhiều nhóm lớn:
+            // chỉ giữ lại các mục đã có avatar hoặc thu gọn nhẹ một nửa.
+            let mut keep = true;
+            map.retain(|_, v| {
+                keep = !keep;
+                !v.avatar.is_empty() || keep
+            });
+            if map.len() >= 4096 {
+                let mut toggle = false;
+                map.retain(|_, _| {
+                    toggle = !toggle;
+                    toggle
+                });
+            }
         }
         for key in [uid.trim(), global.trim()] {
             if key.is_empty() || key == "0" {
@@ -2577,8 +2614,16 @@ pub const OLDER_PAGE_LIMIT: usize = 45;
 /// mở nhóm nặng tức thì; cuộn lên trên sẽ phân trang mượt qua `history_before`).
 pub const INITIAL_HISTORY_LIMIT: u32 = 35;
 
+/// Đọc lịch sử tức thì CHỈ TỪ RAM CACHE (0ms, tuyệt đối không chặn UI thread bằng SQLite).
+pub fn history_cached_only(tid: &str) -> Option<Vec<Message>> {
+    thread_msg_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(tid).cloned())
+}
+
 /// Đọc lịch sử tức thì (< 1ms): ưu tiên cache RAM, hụt thì đọc thẳng SQLite cục bộ
-/// (không chờ bất kỳ request HTTP nào).
+/// (không chờ bất kỳ request HTTP nào). Chỉ nên gọi từ luồng nền hoặc khi đã biết cache nóng.
 pub fn history_instant(tid: &str) -> Result<Vec<Message>, String> {
     if let Ok(map) = thread_msg_cache().lock() {
         if let Some(hit) = map.get(tid) {
@@ -2757,8 +2802,19 @@ pub async fn send_text_styled(
     quote: Option<Value>,
     styles: Option<Value>,
 ) -> Result<(String, String), String> {
+    send_text_full(tid, text, quote, None, styles).await
+}
+
+/// Gửi tin nhắn văn bản kèm trích dẫn, nhắc tên nhóm có cấu trúc (`mentionInfo` UTF-16) và RTF styles.
+pub async fn send_text_full(
+    tid: &str,
+    text: &str,
+    quote: Option<Value>,
+    mentions: Option<Value>,
+    styles: Option<Value>,
+) -> Result<(String, String), String> {
     let v = core()
-        .send_text_with_styles(tid, text, quote, None, styles)
+        .send_text_with_styles(tid, text, quote, mentions, styles)
         .await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
@@ -3282,6 +3338,24 @@ pub async fn forward_many(
         for t in targets {
             invalidate_thread_msg_cache(t);
         }
+    }
+    res
+}
+
+/// Chuyển tiếp tin nhắn gốc (tìm từ SQLite theo `msg_id`/`cli_id`) sang Cloud (`My Documents`)
+/// để giữ nguyên preview ảnh/video/tệp giống thao tác chuột phải trong khung chat.
+pub async fn forward_msg_by_id_to_cloud(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    cloud_id: &str,
+) -> Result<(), String> {
+    let res = core()
+        .forward_message_by_id_to_cloud(tid, msg_id, cli_id, cloud_id)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(cloud_id);
     }
     res
 }
@@ -5135,6 +5209,8 @@ pub async fn media(tid: &str) -> Media {
             href: str_of(p, "href"),
             kind: str_of(p, "type"),
             ts: num_of(p, "ts"),
+            msg_id: str_of(p, "msg_id"),
+            cli_id: str_of(p, "cli_id"),
         })
         .collect();
     let files = arr_of(&v, "files")
@@ -5148,6 +5224,8 @@ pub async fn media(tid: &str) -> Media {
             ext: str_of(f, "ext"),
             synced: bool_of(f, "synced"),
             local_path: str_of(f, "local_path"),
+            msg_id: str_of(f, "msg_id"),
+            cli_id: str_of(f, "cli_id"),
         })
         .collect();
     let links = arr_of(&v, "links")
@@ -5158,6 +5236,8 @@ pub async fn media(tid: &str) -> Media {
             host: str_of(l, "host"),
             thumb: str_of(l, "thumb"),
             ts: num_of(l, "ts"),
+            msg_id: str_of(l, "msg_id"),
+            cli_id: str_of(l, "cli_id"),
         })
         .collect();
     let media = Media { photos, files, links };

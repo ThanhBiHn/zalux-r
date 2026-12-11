@@ -2285,8 +2285,41 @@ impl AppCore {
         Ok(last_resp)
     }
 
+    /// Chuyển tiếp trực tiếp 1 tin nhắn gốc từ SQLite sang Cloud (`My Documents`) theo `msg_id`/`cli_msg_id`
+    /// bằng đúng API `/api/message/forward` (giữ nguyên preview ảnh/video/file như chuột phải ở chat).
+    pub async fn forward_message_by_id_to_cloud(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        cloud_id: &str,
+    ) -> Result<Value, String> {
+        let target = cloud_id.trim();
+        if target.is_empty() {
+            return Err("chưa xác định được ID Cloud / My Documents".to_string());
+        }
+        let Some((msg_type, text, content)) =
+            self.db.find_message_raw_by_id(thread_id, msg_id, cli_msg_id)
+        else {
+            return Err("không tìm thấy tin nhắn gốc trong DB".to_string());
+        };
+        let payload = if content.trim_start().starts_with('{') {
+            serde_json::from_str::<Value>(&content).unwrap_or_else(|_| json!({ "text": text }))
+        } else {
+            json!({ "text": text })
+        };
+        let eff_type = if msg_type.trim().is_empty() {
+            "webchat"
+        } else {
+            msg_type.as_str()
+        };
+        self.forward_message(thread_id, &payload, &[target.to_string()], eff_type, None)
+            .await
+    }
+
     /// Lưu trực tiếp 1 URL ảnh / video / tệp vào Cloud (`My Documents`) bằng cách tải về tệp tạm
-    /// rồi gửi lên `cloud_id` qua `send_file` — đảm bảo hoạt động cả từ Lightbox hoặc khi link CDN cũ hết hạn.
+    /// rồi gửi lên `cloud_id` qua `send_file` — chuẩn hoá ảnh `.jxl`/không đuôi sang `.jpg`/`.png`
+    /// để gửi bằng `photo_original/send` (có preview đầy đủ thay vì rơi thành tệp đính kèm).
     pub async fn save_media_url_to_cloud(
         &self,
         cloud_id: &str,
@@ -2315,7 +2348,11 @@ impl AppCore {
                 return Err(e);
             }
         };
-        let res = self.send_file(target, &saved.to_string_lossy()).await;
+        let upload_path = crate::media::normalize_image_for_upload(&saved, &tmp_dir);
+        let res = self.send_file(target, &upload_path.to_string_lossy()).await;
+        if upload_path != saved {
+            let _ = std::fs::remove_file(&upload_path);
+        }
         let _ = std::fs::remove_file(&saved);
         let _ = std::fs::remove_dir_all(&tmp_dir);
         res

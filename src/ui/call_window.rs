@@ -41,18 +41,28 @@ fn qr_popover_height(reply_count: usize) -> f32 {
 }
 
 fn incoming_window_height(store: &Entity<AppStore>, popup: &IncomingPopupState, cx: &App) -> f32 {
-    let s = store.read(cx);
-    let count = if !s.shell_settings.quick_reply_enabled {
-        0
-    } else if !s.shell_settings.quick_replies.is_empty() {
-        s.shell_settings.quick_replies.len().min(MAX_QR_ITEMS)
-    } else {
-        popup.quick_replies.len().min(MAX_QR_ITEMS)
-    };
-    if count > 0 {
-        CARD_H + QR_GAP + qr_popover_height(count)
-    } else {
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Trên Windows/macOS, cửa sổ trong suốt vẫn đổ bóng DWM quanh toàn bộ kích thước HWND:
+        // mở đúng chiều cao thẻ chính (`CARD_H`) và chỉ `window.resize()` khi hover mở Nhắn nhanh.
+        let _ = (store, popup, cx);
         CARD_H
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = store.read(cx);
+        let count = if !s.shell_settings.quick_reply_enabled {
+            0
+        } else if !s.shell_settings.quick_replies.is_empty() {
+            s.shell_settings.quick_replies.len().min(MAX_QR_ITEMS)
+        } else {
+            popup.quick_replies.len().min(MAX_QR_ITEMS)
+        };
+        if count > 0 {
+            CARD_H + QR_GAP + qr_popover_height(count)
+        } else {
+            CARD_H
+        }
     }
 }
 
@@ -131,14 +141,20 @@ impl IncomingCallWindowView {
     }
 
     fn set_quick_replies_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // KHÔNG gọi `window.resize()` khi hover/rời nút Từ chối để KWin/Wayland không tự căn giữa lại
-        // làm thẻ cuộc gọi bị nhích lên trên; khung trong suốt bên dưới đã được cấp sẵn đúng kích thước.
+        // Trên Linux giữ nguyên không `window.resize()` để KWin/Wayland không tự căn giữa lại;
+        // trên Windows/macOS resize động giữa `CARD_H` và `CARD_H + QR_GAP + qr_h` để không lộ bóng thừa.
         if open {
             if self.show_quick_replies && !self.qr_closing {
                 return;
             }
-            if self.current_reply_count(cx) == 0 {
+            let cnt = self.current_reply_count(cx);
+            if cnt == 0 {
                 return;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let h = CARD_H + QR_GAP + qr_popover_height(cnt);
+                window.resize(size(px(POPUP_W), px(h)));
             }
             self.show_quick_replies = true;
             self.qr_closing = false;
@@ -156,10 +172,15 @@ impl IncomingCallWindowView {
                 cx.background_executor()
                     .timer(Duration::from_millis(165))
                     .await;
-                let _ = weak.update_in(cx, |this, _window, cx| {
+                let _ = weak.update_in(cx, |this, window, cx| {
                     if this.qr_closing && this.qr_anim_gen == anim_gen {
                         this.show_quick_replies = false;
                         this.qr_closing = false;
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            window.resize(size(px(POPUP_W), px(CARD_H)));
+                        }
+                        let _ = window;
                         cx.notify();
                     }
                 });
@@ -578,11 +599,13 @@ impl Render for IncomingCallWindowView {
 
         let mut stack = div()
             .size_full()
+            .font_family(crate::ui::theme::current_ui_font_family())
             .bg(gpui::transparent_black())
             .flex()
             .flex_col()
             .items_start()
             .child(card);
+        stack.text_style().font_fallbacks = Some(crate::ui::theme::emoji_font_fallbacks());
 
         // Popover Từ chối & gửi tin nhắn nhanh tách riêng bên dưới thẻ chính,
         // trượt & mờ mượt 120Hz (thẻ chính giữ nguyên kích thước, không khựng/nhảy bố cục).

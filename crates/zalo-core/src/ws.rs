@@ -43,6 +43,8 @@ impl WsCodec {
         if raw.len() < 5 {
             return Err(ZaloApiError::Message("ws frame too short".into()));
         }
+        let cmd = u16::from_le_bytes([raw[1], raw[2]]);
+        let sub_cmd = raw[3];
         let env: Value = serde_json::from_slice(&raw[4..])?;
         if let Some(k) = env
             .get("key")
@@ -53,12 +55,23 @@ impl WsCodec {
             self.key = Some(B64.decode(k).map_err(|e| ZaloApiError::Crypto(format!("ws key: {e}")))?);
         }
         let encrypt = env.get("encrypt").and_then(|e| e.as_i64()).unwrap_or(0);
-        match env.get("data") {
-            Some(Value::String(data)) => self.decode_event(encrypt, data),
-            Some(Value::Object(_)) | Some(Value::Array(_)) if encrypt == 0 => Ok(env),
-            _ if encrypt == 0 => Ok(serde_json::json!({})),
-            _ => self.decode_event(encrypt, ""),
+        let mut out = match env.get("data") {
+            Some(Value::String(data)) => self.decode_event(encrypt, data)?,
+            Some(Value::Object(_)) | Some(Value::Array(_)) if encrypt == 0 => env,
+            _ if encrypt == 0 => serde_json::json!({}),
+            _ => self.decode_event(encrypt, "")?,
+        };
+        // Bảo toàn `cmd` và `subCmd` từ 4-byte binary header vào JSON kết quả (nếu payload chưa có)
+        // để tầng `live.rs` phân biệt chuẩn xác frame lịch sử `610/611` với push live `612`, `617`, `620`.
+        if let Some(obj) = out.as_object_mut() {
+            if cmd != 0 {
+                obj.entry("cmd".to_string())
+                    .or_insert_with(|| serde_json::json!(cmd));
+            }
+            obj.entry("subCmd".to_string())
+                .or_insert_with(|| serde_json::json!(sub_cmd));
         }
+        Ok(out)
     }
 
     fn decode_event(&self, encrypt: i64, data: &str) -> Result<Value> {

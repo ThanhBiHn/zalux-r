@@ -25,7 +25,8 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
-    InputEvent, RopeExt as _, TextDecoration, Textarea, TextareaState,
+    Enter, Escape, Indent, IndentInline, InputEvent, MoveDown, MoveUp, RopeExt as _,
+    TextDecoration, Textarea, TextareaState,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -597,17 +598,168 @@ fn build_rich_decorations(fmt: &ComposerFmt, pal: Palette) -> Vec<TextDecoration
         .collect()
 }
 
+/// Tìm các khoảng byte `(start, end)` của `@All` / `@Mọi người` / `@<Tên thành viên>` hợp lệ
+/// trong chuỗi `draft` để tô sáng trực tiếp trong ô soạn tin giống hệt bong bóng chat phía trên.
+fn find_group_mention_byte_ranges(
+    text: &str,
+    members: &[api::GroupMember],
+) -> Vec<(usize, usize)> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
+    let mut names: Vec<&str> = members
+        .iter()
+        .map(|m| m.name.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    let is_before_ok = |idx: usize| -> bool {
+        if idx == 0 {
+            return true;
+        }
+        text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    };
+    let is_after_ok = |end: usize| -> bool {
+        if end >= text.len() {
+            return true;
+        }
+        text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    };
+
+    let mut out = Vec::new();
+    let mut scan = 0usize;
+    while let Some(rel) = text[scan..].find('@') {
+        let at_idx = scan + rel;
+        if !is_before_ok(at_idx) {
+            scan = at_idx + 1;
+            continue;
+        }
+        let after_at = at_idx + 1;
+        let rest = &text[after_at..];
+
+        let mut best_end: Option<usize> = None;
+        for &name in &names {
+            if rest.starts_with(name) {
+                let end_b = after_at + name.len();
+                if is_after_ok(end_b) {
+                    best_end = Some(end_b);
+                    break;
+                }
+            }
+        }
+        for all_tok in ["Mọi người", "All", "all"] {
+            if rest.len() >= all_tok.len()
+                && rest.is_char_boundary(all_tok.len())
+                && rest[..all_tok.len()].eq_ignore_ascii_case(all_tok)
+            {
+                let end_b = after_at + all_tok.len();
+                if best_end.is_none_or(|prev| end_b > prev) && is_after_ok(end_b) {
+                    best_end = Some(end_b);
+                }
+            }
+        }
+
+        if let Some(end_b) = best_end {
+            out.push((at_idx, end_b));
+            scan = end_b;
+        } else {
+            scan = after_at;
+        }
+    }
+    out
+}
+
+/// Dựng danh sách ứng viên `@mention` khớp truy vấn (có hỗ trợ tìm không dấu tiếng Việt).
+fn compute_mention_candidates(
+    draft: &str,
+    is_group: bool,
+    group_members: &[api::GroupMember],
+) -> Option<(usize, String, bool, Vec<api::GroupMember>)> {
+    if !is_group {
+        return None;
+    }
+    let (at, q) = trailing_mention_query(draft)?;
+    let ql = q.to_lowercase();
+    let q_ascii = fold_vi_ascii(q);
+    let include_all = ql.is_empty()
+        || "all".starts_with(&ql)
+        || "mọi người".contains(&ql)
+        || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
+
+    let mut list: Vec<api::GroupMember> = group_members
+        .iter()
+        .filter(|m| !m.name.is_empty())
+        .filter(|m| {
+            ql.is_empty()
+                || m.name.to_lowercase().contains(&ql)
+                || (!q_ascii.is_empty() && fold_vi_ascii(&m.name).contains(&q_ascii))
+        })
+        .cloned()
+        .collect();
+    // Ưu tiên tên bắt đầu bằng từ khoá lên đầu danh sách để bấm Tab/Enter chọn ngay kết quả sát nhất.
+    if !ql.is_empty() {
+        list.sort_by_key(|m| {
+            let nl = m.name.to_lowercase();
+            let na = fold_vi_ascii(&m.name);
+            let starts = nl.starts_with(&ql) || (!q_ascii.is_empty() && na.starts_with(&q_ascii));
+            let word_starts = nl.split_whitespace().any(|w| w.starts_with(&ql))
+                || (!q_ascii.is_empty() && na.split_whitespace().any(|w| w.starts_with(&q_ascii)));
+            if starts {
+                0u8
+            } else if word_starts {
+                1u8
+            } else {
+                2u8
+            }
+        });
+    }
+    list.truncate(7);
+    if !include_all && list.is_empty() {
+        None
+    } else {
+        Some((at, q.to_string(), include_all, list))
+    }
+}
+
 fn sync_editor_decorations(
     store: &Entity<AppStore>,
     input: &Entity<TextareaState>,
     cx: &mut App,
 ) {
-    let (fmt, theme) = {
+    let (fmt, theme, draft, is_group, members) = {
         let s = store.read(cx);
-        (s.composer_fmt.clone(), s.shell_settings.theme.clone())
+        let is_group = s.active_thread().map(|t| t.group).unwrap_or(false);
+        let members = if is_group && s.active.as_deref() == Some(s.group_info.id.as_str()) {
+            s.group_info.members.clone()
+        } else {
+            Vec::new()
+        };
+        (
+            s.composer_fmt.clone(),
+            s.shell_settings.theme.clone(),
+            s.draft.clone(),
+            is_group,
+            members,
+        )
     };
     let pal = palette(&theme);
-    let decs = build_rich_decorations(&fmt, pal);
+    let mut decs = build_rich_decorations(&fmt, pal);
+    if is_group && draft.contains('@') {
+        for (start, end) in find_group_mention_byte_ranges(&draft, &members) {
+            let mut hs = HighlightStyle::default();
+            hs.color = Some(pal.accent_fg);
+            hs.background_color = Some(pal.accent_soft);
+            hs.font_weight = Some(FontWeight::SEMIBOLD);
+            decs.push(TextDecoration::new(start..end, hs));
+        }
+    }
     input.update(cx, |ed, cx| {
         ed.set_decorations(decs, cx);
     });
@@ -629,6 +781,9 @@ pub struct ComposerView {
     last_send_on_enter: bool,
     last_placeholder_key: (bool, bool),
     suppress_change: bool,
+    mention_sel_idx: usize,
+    mention_last_query: String,
+    mention_dismissed_at: Option<usize>,
     _subs: Vec<Subscription>,
 }
 
@@ -736,6 +891,11 @@ impl ComposerView {
                     if is_composing {
                         return;
                     }
+                    // Nếu popup `@mention` đang mở và không bấm Shift/Ctrl: chọn ngay mục đang highlight
+                    // thay vì gửi tin nhắn thô.
+                    if !*shift && !*secondary && this.try_accept_active_mention(window, cx) {
+                        return;
+                    }
                     let send_on_enter = store_in.read(cx).shell_settings.send_on_enter;
                     let should_send = *secondary || (send_on_enter && !*shift);
                     if should_send {
@@ -829,8 +989,54 @@ impl ComposerView {
             last_send_on_enter: send_on_enter,
             last_placeholder_key: (fmt_open, lang.is_en()),
             suppress_change: false,
+            mention_sel_idx: 0,
+            mention_last_query: String::new(),
+            mention_dismissed_at: None,
             _subs: subs,
         }
+    }
+
+    fn active_mention_context(
+        &self,
+        cx: &App,
+    ) -> Option<(String, usize, String, bool, Vec<api::GroupMember>)> {
+        let draft = self.draft_input.read(cx).value().to_string();
+        let (is_group, members) = {
+            let s = self.store.read(cx);
+            let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
+            (grp, s.group_info.members.clone())
+        };
+        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members)?;
+        if self.mention_dismissed_at == Some(at) {
+            return None;
+        }
+        Some((draft, at, q, include_all, list))
+    }
+
+    fn try_accept_active_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((draft, at, _q, include_all, members)) = self.active_mention_context(cx) else {
+            return false;
+        };
+        let total = usize::from(include_all) + members.len();
+        if total == 0 {
+            return false;
+        }
+        let sel = self.mention_sel_idx.min(total - 1);
+        let base = &draft[..at];
+        let next_draft = if include_all && sel == 0 {
+            format!("{base}@All ")
+        } else {
+            let m_idx = if include_all { sel - 1 } else { sel };
+            let Some(m) = members.get(m_idx) else {
+                return false;
+            };
+            format!("{base}@{} ", m.name)
+        };
+        self.mention_sel_idx = 0;
+        self.mention_last_query.clear();
+        self.mention_dismissed_at = None;
+        self.set_draft_and_focus(next_draft, window, cx);
+        true
     }
 
     /// Đưa con trỏ nhập liệu vào ô soạn tin (gọi khi bấm Trả lời, chọn hội thoại, v.v.).
@@ -955,6 +1161,7 @@ impl ComposerView {
             }
             cx.notify();
         });
+        sync_editor_decorations(&self.store, &self.draft_input, cx);
         cx.notify();
     }
 
@@ -1011,6 +1218,33 @@ impl ComposerView {
         sync_editor_decorations(store, input, cx);
     }
 
+    fn move_mention_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some((_draft, _at, _q, include_all, members)) = self.active_mention_context(cx) else {
+            return false;
+        };
+        let total = usize::from(include_all) + members.len();
+        if total == 0 {
+            return false;
+        }
+        let cur = self.mention_sel_idx.min(total - 1);
+        self.mention_sel_idx = if delta < 0 {
+            if cur == 0 { total - 1 } else { cur - 1 }
+        } else {
+            (cur + 1) % total
+        };
+        cx.notify();
+        true
+    }
+
+    fn dismiss_active_mention(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((_draft, at, _q, _include_all, _members)) = self.active_mention_context(cx) else {
+            return false;
+        };
+        self.mention_dismissed_at = Some(at);
+        cx.notify();
+        true
+    }
+
     fn handle_capture_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -1021,7 +1255,22 @@ impl ComposerView {
         let ctrl = mods.control || mods.platform;
         let key = ev.keystroke.key.as_str();
 
+        // Tab thường bị focus-traversal xử lý ở tầng window (không luôn đi qua action IndentInline):
+        // chặn bằng `window.prevent_default()` + `stop_propagation()` ngay khi popup `@mention` đang mở.
+        if !ctrl && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("tab") {
+            if self.try_accept_active_mention(window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if key.eq_ignore_ascii_case("escape") {
+            if self.dismiss_active_mention(cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             let picker_open = self.store.read(cx).sticker_open;
             if picker_open {
                 self.store.update(cx, |s, cx| {
@@ -1310,11 +1559,14 @@ impl ComposerView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_mention_popup(
         &self,
         draft: &str,
         at_pos: usize,
+        include_all: bool,
         members: &[api::GroupMember],
+        selected_idx: usize,
         lang: Lang,
         pal: Palette,
         cx: &mut Context<Self>,
@@ -1332,14 +1584,103 @@ impl ComposerView {
             .border_color(pal.border_strong)
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.muted)
+                    .w_full()
                     .pb(px(3.0))
-                    .child(t(lang, "Nhắc thành viên", "Mention member")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(t(lang, "Nhắc thành viên", "Mention member")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(pal.faint)
+                            .child(t(lang, "↑↓ chọn · Tab / Enter chèn", "↑↓ move · Tab / Enter select")),
+                    ),
             );
 
+        if include_all {
+            let all_draft = format!("{base}@All ");
+            let is_sel = selected_idx == 0;
+            list = list.child(
+                div()
+                    .id("mn-all")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(if is_sel {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_sel {
+                        hexa(0x3f9bff, 0.35)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if is_sel { pal.accent_soft } else { pal.surface3 }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.mention_sel_idx = 0;
+                        this.mention_dismissed_at = None;
+                        this.set_draft_and_focus(all_draft.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .rounded_full()
+                            .bg(pal.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.accent_fg)
+                            .child("@"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .child("@All"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(t(
+                                        lang,
+                                        "Nhắc tất cả thành viên trong nhóm",
+                                        "Notify everyone in this group",
+                                    )),
+                            ),
+                    ),
+            );
+        }
+
         for (idx, m) in members.iter().enumerate() {
+            let item_pos = idx + usize::from(include_all);
+            let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
@@ -1350,10 +1691,23 @@ impl ComposerView {
                 .px(px(8.0))
                 .py(px(5.0))
                 .rounded(px(8.0))
+                .bg(if is_sel {
+                    pal.accent_soft
+                } else {
+                    gpui::transparent_black()
+                })
+                .border_1()
+                .border_color(if is_sel {
+                    hexa(0x3f9bff, 0.35)
+                } else {
+                    gpui::transparent_black()
+                })
                 .cursor_pointer()
-                .hover(move |s| s.bg(pal.surface3))
+                .hover(move |s| s.bg(if is_sel { pal.accent_soft } else { pal.surface3 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
+                    this.mention_sel_idx = 0;
+                    this.mention_dismissed_at = None;
                     this.set_draft_and_focus(next_draft.clone(), window, cx);
                 }))
                 .child(render_avatar(
@@ -2215,25 +2569,26 @@ impl Render for ComposerView {
         let pal = palette(&theme_name);
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx: Option<(usize, Vec<api::GroupMember>)> = if is_group {
-            trailing_mention_query(&draft).and_then(|(at, q)| {
-                let ql = q.to_lowercase();
-                let list: Vec<api::GroupMember> = group_members
-                    .iter()
-                    .filter(|m| !m.name.is_empty())
-                    .filter(|m| ql.is_empty() || m.name.to_lowercase().contains(&ql))
-                    .take(6)
-                    .cloned()
-                    .collect();
-                if list.is_empty() {
-                    None
-                } else {
-                    Some((at, list))
+        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members);
+        if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
+            let query_key = format!("{at_pos}:{q}");
+            if self.mention_last_query != query_key {
+                self.mention_last_query = query_key;
+                self.mention_sel_idx = 0;
+                if self.mention_dismissed_at.is_some_and(|d| d != at_pos) {
+                    self.mention_dismissed_at = None;
                 }
-            })
+            }
+            let total = usize::from(include_all) + list.len();
+            if total > 0 && self.mention_sel_idx >= total {
+                self.mention_sel_idx = 0;
+            }
         } else {
-            None
-        };
+            self.mention_sel_idx = 0;
+            self.mention_last_query.clear();
+            self.mention_dismissed_at = None;
+        }
+        let mention_ctx = mention_ctx.filter(|(at_pos, _, _, _)| self.mention_dismissed_at != Some(*at_pos));
 
         let store_drop = self.store.clone();
         let store_paste = self.store.clone();
@@ -2270,11 +2625,52 @@ impl Render for ComposerView {
                     chat_actions::queue_pending_files(store_drop.clone(), list, cx);
                 }
             })
-            .capture_key_down(cx.listener(Self::handle_capture_key_down));
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            // Chặn trực tiếp GPUI actions của `Textarea` ở pha capture (giống `list_popup.rs`
+            // trong `gpui-component`) để ↑/↓ đổi người, Tab/Enter chọn người mà KHÔNG gửi nhầm tin nhắn!
+            .capture_action(cx.listener(|this, _: &MoveUp, _window, cx| {
+                if this.move_mention_selection(-1, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _window, cx| {
+                if this.move_mention_selection(1, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, act: &Enter, window, cx| {
+                if !act.shift && !act.secondary && this.try_accept_active_mention(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.try_accept_active_mention(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Indent, window, cx| {
+                if this.try_accept_active_mention(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, _window, cx| {
+                if this.dismiss_active_mention(cx) {
+                    cx.stop_propagation();
+                }
+            }));
 
-        // Gợi ý @mention trong nhóm.
-        if let Some((at_pos, members)) = mention_ctx {
-            root = root.child(self.render_mention_popup(&draft, at_pos, &members, lang, pal, cx));
+        // Gợi ý @mention trong nhóm (hỗ trợ cả @All + chọn nhanh bằng ↑↓ / Tab / Enter).
+        if let Some((at_pos, _q, include_all, members)) = mention_ctx {
+            root = root.child(self.render_mention_popup(
+                &draft,
+                at_pos,
+                include_all,
+                &members,
+                self.mention_sel_idx,
+                lang,
+                pal,
+                cx,
+            ));
         }
 
         // Gợi ý :shortcode: emoji khi đang gõ.

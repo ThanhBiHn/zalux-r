@@ -98,6 +98,8 @@ pub struct ShellSettings {
     pub lang: String,
     /// Cỡ chữ tin nhắn: `"sm"` | `"md"` | `"lg"`.
     pub font_size: String,
+    /// Phông chữ giao diện: `"system"` (mặc định OS sắc nét như Chrome) | `"inter"` | `"be_vietnam_pro"`.
+    pub font_family: String,
     /// Nhấn Enter để gửi (`false` → Ctrl+Enter gửi, Enter xuống dòng).
     pub send_on_enter: bool,
     /// Bắn desktop notification khi có tin nhắn mới.
@@ -155,6 +157,7 @@ impl Default for ShellSettings {
             theme: "dark".into(),
             lang: "vi".into(),
             font_size: "md".into(),
+            font_family: "system".into(),
             send_on_enter: true,
             notifications: true,
             notify_hide_preview: false,
@@ -244,6 +247,13 @@ impl ShellSettings {
                     if let Some(s) = v.as_str() {
                         if matches!(s, "sm" | "md" | "lg") {
                             out.font_size = s.to_string();
+                        }
+                    }
+                }
+                "font_family" => {
+                    if let Some(s) = v.as_str() {
+                        if matches!(s, "system" | "inter" | "be_vietnam_pro") {
+                            out.font_family = s.to_string();
                         }
                     }
                 }
@@ -815,6 +825,7 @@ mod tests {
             theme: "light".into(),
             lang: "en".into(),
             font_size: "lg".into(),
+            font_family: "inter".into(),
             send_on_enter: false,
             notifications: false,
             notify_hide_preview: true,
@@ -838,10 +849,11 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 22);
+        assert_eq!(obj.len(), 23);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");
+        assert_eq!(v["font_family"], "inter");
         assert_eq!(v["send_on_enter"], false);
         assert_eq!(v["notifications"], false);
         assert_eq!(v["notify_hide_preview"], true);

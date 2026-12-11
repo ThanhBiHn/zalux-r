@@ -457,11 +457,12 @@ impl AppCore {
             .unwrap_or(0);
         let req_id = format!("old_react_{cmd}_{now_ms}");
         // `WsConnection::send_cmd` đã tự gắn 4-byte binary header `[1, cmd_lo, cmd_hi, sub]`,
-        // nên body gửi vào `ws_out` bắt buộc phải là JSON phẳng giống `request_old_messages`.
+        // nên body gửi vào `ws_out` bắt buộc phải là JSON phẳng.
+        // Lần kéo đầu tiên của hàng đợi phản hồi cảm xúc dùng `lastId: 1` (số nguyên 1).
         let body = serde_json::json!({
             "first": true,
             "reqId": req_id,
-            "lastId": "0",
+            "lastId": 1,
             "preIds": [],
         })
         .to_string();
@@ -511,11 +512,12 @@ impl AppCore {
                 .unwrap_or(0)
         );
         // `WsConnection::send_cmd` đã tự gắn 4-byte header `[1, cmd_lo, cmd_hi, sub]`,
-        // nên payload gửi vào `ws_out` phải là JSON phẳng giống `open_queues` trong `live.rs`.
+        // nên payload gửi vào `ws_out` phải là JSON phẳng giống `open_queues` trong `live.rs`
+        // với `lastId: 1` cho trang đầu tiên.
         let body = serde_json::json!({
             "first": true,
             "reqId": req_id,
-            "lastId": "0",
+            "lastId": 1,
             "preIds": [],
         })
         .to_string();
@@ -773,7 +775,7 @@ mod tests {
         assert_eq!((cmd, sub), (510, 1));
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["first"], true);
-        assert_eq!(v["lastId"], "0");
+        assert_eq!(v["lastId"], 1);
         assert!(v["reqId"].as_str().is_some_and(|s| s.starts_with("old_510_")));
         assert!(v.get("version").is_none(), "send_cmd tự gắn header, body phải phẳng");
 
@@ -833,7 +835,7 @@ mod tests {
         assert_eq!((cmd, sub), (610, 1));
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["first"], true);
-        assert_eq!(v["lastId"], "0");
+        assert_eq!(v["lastId"], 1);
         assert_eq!(v["preIds"], serde_json::json!([]));
         assert!(
             v["reqId"]

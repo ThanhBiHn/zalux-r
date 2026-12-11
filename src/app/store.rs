@@ -38,6 +38,7 @@ pub struct AppStore {
     pub threads: Vec<api::Thread>,
     pub active: Option<String>,
     pub messages: Vec<api::Message>,
+    pub messages_rev: u64,
     pub loading_threads: bool,
     pub loading_chat: bool,
     pub chat_seq: u64,
@@ -244,6 +245,11 @@ pub struct AppStore {
 impl EventEmitter<AppEvent> for AppStore {}
 
 impl AppStore {
+    #[inline]
+    pub fn bump_messages_rev(&mut self) {
+        self.messages_rev = self.messages_rev.wrapping_add(1);
+    }
+
     pub fn new() -> Self {
         let dir = system::window_state::shell_data_dir();
         let settings = system::window_state::load_shell_settings(&dir);
@@ -273,6 +279,7 @@ impl AppStore {
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),
+            messages_rev: 0,
             loading_threads: false,
             loading_chat: false,
             chat_seq: 0,
@@ -940,6 +947,8 @@ pub fn lightbox_item_from_photo(p: &api::MediaPhoto) -> Option<LightboxItem> {
         } else {
             &p.thumb
         }
+    } else if !p.href.is_empty() {
+        &p.href
     } else if !p.url.is_empty() {
         &p.url
     } else {
@@ -948,7 +957,11 @@ pub fn lightbox_item_from_photo(p: &api::MediaPhoto) -> Option<LightboxItem> {
     if u.is_empty() {
         None
     } else {
-        Some(LightboxItem::media(u.clone(), p.thumb.clone(), is_vid))
+        let mut it = LightboxItem::media(u.clone(), p.thumb.clone(), is_vid);
+        it.msg_id = p.msg_id.clone();
+        it.cli_id = p.cli_id.clone();
+        it.ts = p.ts;
+        Some(it)
     }
 }
 
@@ -959,8 +972,8 @@ pub fn build_lightbox_gallery(
 ) -> (Vec<LightboxItem>, usize) {
     let mut items: Vec<LightboxItem> = Vec::new();
     let mut seen = HashSet::<String>::new();
-    // Lập bản đồ URL -> (msg_id, cli_id) từ `messages_asc` để gắn mã tin nhắn vào cả ảnh từ gallery.
-    let mut url_to_msg: HashMap<String, (String, String)> = HashMap::new();
+    // Lập bản đồ URL -> (msg_id, cli_id, ts) từ `messages_asc` để gắn mã tin nhắn vào cả ảnh từ gallery.
+    let mut url_to_msg: HashMap<String, (String, String, i64)> = HashMap::new();
     for m in messages_asc.iter() {
         let Some(att) = m.attachment.as_ref() else {
             continue;
@@ -968,7 +981,7 @@ pub fn build_lightbox_gallery(
         if !matches!(att.kind.as_str(), "image" | "gif" | "video") {
             continue;
         }
-        let ids = (m.id.clone(), m.cli_id.clone());
+        let ids = (m.id.clone(), m.cli_id.clone(), m.ts);
         for cand in [&att.url, &att.href, &att.thumb] {
             if !cand.is_empty() {
                 url_to_msg.entry(cand.clone()).or_insert_with(|| ids.clone());
@@ -978,12 +991,17 @@ pub fn build_lightbox_gallery(
     for p in photos_desc.iter().rev() {
         if let Some(mut it) = lightbox_item_from_photo(p) {
             if seen.insert(it.url.clone()) {
-                if let Some((mid, cid)) = url_to_msg
-                    .get(&it.url)
-                    .or_else(|| url_to_msg.get(&it.thumb))
-                {
-                    it.msg_id = mid.clone();
-                    it.cli_id = cid.clone();
+                if it.msg_id.is_empty() && it.cli_id.is_empty() {
+                    if let Some((mid, cid, ts)) = url_to_msg
+                        .get(&it.url)
+                        .or_else(|| url_to_msg.get(&it.thumb))
+                    {
+                        it.msg_id = mid.clone();
+                        it.cli_id = cid.clone();
+                        if it.ts == 0 {
+                            it.ts = *ts;
+                        }
+                    }
                 }
                 items.push(it);
             }
@@ -1018,19 +1036,27 @@ pub fn build_lightbox_gallery(
         );
         it.msg_id = m.id.clone();
         it.cli_id = m.cli_id.clone();
+        it.ts = m.ts;
         items.push(it);
     }
-    let index = if let Some(pos) = items.iter().position(|it| it.url == fallback_item.url) {
+    let index = if let Some(pos) = items.iter().position(|it| {
+        it.url == fallback_item.url
+            || (!fallback_item.msg_id.is_empty() && it.msg_id == fallback_item.msg_id)
+            || (!fallback_item.thumb.is_empty() && it.thumb == fallback_item.thumb)
+    }) {
         pos
     } else {
         let mut fb = fallback_item.clone();
         if fb.msg_id.is_empty() && fb.cli_id.is_empty() {
-            if let Some((mid, cid)) = url_to_msg
+            if let Some((mid, cid, ts)) = url_to_msg
                 .get(&fb.url)
                 .or_else(|| url_to_msg.get(&fb.thumb))
             {
                 fb.msg_id = mid.clone();
                 fb.cli_id = cid.clone();
+                if fb.ts == 0 {
+                    fb.ts = *ts;
+                }
             }
         }
         items.push(fb);

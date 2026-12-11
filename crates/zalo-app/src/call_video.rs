@@ -1023,8 +1023,48 @@ fn video_pipe_with_id(
     // cờ tương thích FFmpeg 6/7/8/9 (`-flags low_delay -threads 1 -probesize 4096`, KHÔNG dùng
     // `-fflags nobuffer` vốn khiến FFmpeg 7+ vứt khung đầu, bắt buộc `-pix_fmt yuvj420p -strict -1`
     // để MJPEG không chết với `exit=234` trên YUV limited range) và tự chuyển `h264` ↔ `hevc`.
+    let ff_bin = zalo_media::video::ffmpeg_executable();
+    crate::call_engine::log_call(
+        &core,
+        format!(
+            "[call-video] fallback ffmpeg mjpeg decoder (bin={})",
+            ff_bin.display()
+        ),
+    );
     let max_dim: u32 = if extra.is_some() { 960 } else { 1280 };
     start_ffmpeg_mjpeg_pipe(core, call_id, extra, None, stop, max_dim)
+}
+
+/// Kiểm tra một Access Unit Annex-B có chứa keyframe kèm parameter sets hợp lệ để khởi động
+/// sạch bộ giải mã `ffmpeg` (tránh bơm P-frame thiếu SPS/PPS làm `ffmpeg -probesize 4096` lỗi).
+pub(crate) fn annexb_has_decodable_keyframe(annexb: &[u8], hevc: bool) -> bool {
+    let mut has_key = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_vps = !hevc;
+    for nal in split_annexb_nals(annexb) {
+        let body = strip_prefix(&nal);
+        let Some(&hdr) = body.first() else {
+            continue;
+        };
+        if hevc {
+            match (hdr >> 1) & 0x3f {
+                16..=21 => has_key = true,
+                32 => has_vps = true,
+                33 => has_sps = true,
+                34 => has_pps = true,
+                _ => {}
+            }
+        } else {
+            match hdr & 0x1f {
+                5 => has_key = true,
+                7 => has_sps = true,
+                8 => has_pps = true,
+                _ => {}
+            }
+        }
+    }
+    has_key && has_vps && has_sps && has_pps
 }
 
 /// Tham số `ffmpeg` giải mã luồng Annex-B (`h264` hoặc `hevc`) ra luồng JPEG nối tiếp độ trễ thấp,
@@ -1068,6 +1108,8 @@ pub(crate) fn ffmpeg_mjpeg_decode_args(hevc: bool, max_dim: u32) -> Vec<String> 
         "mjpeg".into(),
         "-q:v".into(),
         "5".into(),
+        "-flush_packets".into(),
+        "1".into(),
         "-".into(),
     ]);
     args
@@ -1082,7 +1124,9 @@ fn spawn_ffmpeg_mjpeg_worker(
     local_slot: Option<&'static str>,
     stop: Arc<AtomicBool>,
 ) -> Option<(std::process::ChildStdin, Arc<AtomicBool>)> {
-    let mut ff_cmd = Command::new(zalo_media::video::ffmpeg_executable());
+    let ff_bin = zalo_media::video::ffmpeg_executable();
+    let codec_label = if hevc { "hevc" } else { "h264" };
+    let mut ff_cmd = Command::new(&ff_bin);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
@@ -1096,9 +1140,25 @@ fn spawn_ffmpeg_mjpeg_worker(
         .stderr(Stdio::piped())
         .spawn()
     {
-        Ok(c) => c,
+        Ok(c) => {
+            crate::call_engine::log_call(
+                &core,
+                format!(
+                    "[call-video] spawned ffmpeg decoder ({codec_label}, bin={}, slot={})",
+                    ff_bin.display(),
+                    local_slot.unwrap_or("remote")
+                ),
+            );
+            c
+        }
         Err(e) => {
-            eprintln!("[call-video] không khởi chạy được ffmpeg decoder ({}): {e}", if hevc { "hevc" } else { "h264" });
+            crate::call_engine::log_call(
+                &core,
+                format!(
+                    "[call-video] không khởi chạy được ffmpeg decoder ({codec_label}, bin={}): {e}",
+                    ff_bin.display()
+                ),
+            );
             return None;
         }
     };
@@ -1109,12 +1169,17 @@ fn spawn_ffmpeg_mjpeg_worker(
     let worker_stop_rd = worker_stop.clone();
 
     if let Some(mut err_pipe) = stderr {
+        let core_err = core.clone();
         std::thread::spawn(move || {
             let mut msg = String::new();
             let _ = err_pipe.read_to_string(&mut msg);
             let trimmed = msg.trim();
             if !trimmed.is_empty() {
-                eprintln!("[call-video] ffmpeg stderr: {trimmed}");
+                let preview: String = trimmed.chars().take(600).collect();
+                crate::call_engine::log_call(
+                    &core_err,
+                    format!("[call-video] ffmpeg stderr ({codec_label}): {preview}"),
+                );
             }
         });
     }
@@ -1123,6 +1188,7 @@ fn spawn_ffmpeg_mjpeg_worker(
         let mut acc: Vec<u8> = Vec::new();
         let mut buf = [0u8; 16384];
         let mut last = Instant::now() - Duration::from_secs(1);
+        let mut logged_first = false;
         while !stop.load(Ordering::Relaxed) && !worker_stop_rd.load(Ordering::Relaxed) {
             let n = match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -1150,6 +1216,19 @@ fn spawn_ffmpeg_mjpeg_worker(
                 }
                 last = Instant::now();
                 let (w, h) = jpeg_dimensions(&frame);
+                if !logged_first {
+                    logged_first = true;
+                    crate::call_engine::log_call(
+                        &core,
+                        format!(
+                            "[call-video] ffmpeg decoded first frame ({codec_label}, slot={}) {}x{} bytes={}",
+                            local_slot.unwrap_or("remote"),
+                            w,
+                            h,
+                            frame.len()
+                        ),
+                    );
+                }
                 if let Some(slot) = local_slot {
                     let seq = store_live_frame(slot, w, h, frame);
                     if let Some((cid, _)) = &extra {
@@ -1222,6 +1301,8 @@ fn start_ffmpeg_mjpeg_pipe(
     let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(24);
     std::thread::spawn(move || {
         let mut active: Option<(bool, std::process::ChildStdin, Arc<AtomicBool>)> = None;
+        let mut skipped_pre_key: u32 = 0;
+        let mut last_spawn_fail: Option<Instant> = None;
         while !stop.load(Ordering::Relaxed) {
             let (data, hevc) = match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(item) => item,
@@ -1233,6 +1314,16 @@ fn start_ffmpeg_mjpeg_pipe(
                 None => true,
             };
             if need_spawn {
+                // Chờ đúng keyframe (SPS+PPS+IDR hoặc VPS+SPS+PPS+IRAP) trước khi khởi động `ffmpeg`
+                // để tránh bơm P-frame rác làm `ffmpeg -probesize 4096` lỗi hoặc kẹt đầu luồng.
+                // Nếu quá 30 khung vẫn không thấy keyframe (vd nguồn intra-refresh), vẫn thử mở.
+                if !annexb_has_decodable_keyframe(&data, hevc) && skipped_pre_key < 30 {
+                    skipped_pre_key += 1;
+                    continue;
+                }
+                if last_spawn_fail.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                    continue;
+                }
                 if let Some((_, old_stdin, old_stop)) = active.take() {
                     old_stop.store(true, Ordering::Relaxed);
                     drop(old_stdin);
@@ -1246,15 +1337,27 @@ fn start_ffmpeg_mjpeg_pipe(
                     local_slot,
                     stop.clone(),
                 ) {
+                    skipped_pre_key = 0;
+                    last_spawn_fail = None;
                     active = Some((hevc, stdin, wstop));
                 } else {
-                    break;
+                    // Không thoát vĩnh viễn luồng decode — giãn 3s để thử hồi phục nếu có keyframe mới.
+                    last_spawn_fail = Some(Instant::now());
+                    continue;
                 }
             }
             if let Some((_, stdin, wstop)) = active.as_mut() {
                 if stdin.write_all(&data).is_err() || stdin.flush().is_err() {
+                    crate::call_engine::log_call(
+                        &core,
+                        format!(
+                            "[call-video] ffmpeg stdin broken pipe (slot={}) -> đợi keyframe để khởi động lại",
+                            local_slot.unwrap_or("remote")
+                        ),
+                    );
                     wstop.store(true, Ordering::Relaxed);
                     active = None;
+                    skipped_pre_key = 0;
                 }
             }
         }
@@ -1927,11 +2030,38 @@ mod tests {
         assert!(h264.windows(2).any(|w| w == ["-f", "h264"]));
         assert!(h264.windows(2).any(|w| w == ["-strict", "-1"]));
         assert!(h264.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(h264.windows(2).any(|w| w == ["-flush_packets", "1"]));
         assert!(h264.iter().any(|a| a.contains("yuvj420p")));
         assert!(!h264.iter().any(|a| a == "nobuffer"));
 
         let hevc = ffmpeg_mjpeg_decode_args(true, 960);
         assert!(hevc.windows(2).any(|w| w == ["-f", "hevc"]));
         assert!(hevc.iter().any(|a| a.contains("min(960,iw)")));
+    }
+
+    #[test]
+    fn annexb_keyframe_gate_requires_param_sets_before_spawning_ffmpeg() {
+        // P-frame đơn lẻ (NAL type 1) không đủ điều kiện khởi chạy ffmpeg.
+        let p_only = [0, 0, 0, 1, 0x41, 0x9a, 0x01];
+        assert!(!annexb_has_decodable_keyframe(&p_only, false));
+
+        // SPS (7) + PPS (8) + IDR (5) đủ điều kiện khởi chạy sạch.
+        let idr_full = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e,
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
+        ];
+        assert!(annexb_has_decodable_keyframe(&idr_full, false));
+
+        // HEVC trail slice (type 1 → hdr 0x02) không đủ; VPS(32)+SPS(33)+PPS(34)+IDR(19) đủ.
+        let hevc_p = [0, 0, 0, 1, 0x02, 0x01, 0xaa];
+        assert!(!annexb_has_decodable_keyframe(&hevc_p, true));
+        let hevc_key = [
+            0, 0, 0, 1, 32 << 1, 0x01, 0x00,
+            0, 0, 0, 1, 33 << 1, 0x01, 0x00,
+            0, 0, 0, 1, 34 << 1, 0x01, 0x00,
+            0, 0, 0, 1, 19 << 1, 0x01, 0x00,
+        ];
+        assert!(annexb_has_decodable_keyframe(&hevc_key, true));
     }
 }
