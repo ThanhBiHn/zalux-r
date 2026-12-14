@@ -242,6 +242,9 @@ impl PickerView {
             move |this, input, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let kw = input.read(cx).value().to_string();
+                    if kw == this.last_synced_kw {
+                        return;
+                    }
                     this.last_synced_kw = kw.clone();
                     let tab = store_ev.read(cx).pick_tab;
 
@@ -350,7 +353,7 @@ impl PickerView {
         if tab == 1 {
             t(lang, "Tìm kiếm emoji", "Search emoji")
         } else if tab == 2 {
-            t(lang, "Tìm kiếm GIF thịnh hành…", "Search trending GIFs…")
+            t(lang, "Tìm meme và GIF…", "Search memes and GIFs…")
         } else if store_view {
             t(lang, "Tìm bộ sticker", "Search sticker packs")
         } else {
@@ -478,7 +481,7 @@ impl PickerView {
                     .gap(px(4.0))
                     .child(seg_btn("pick-tab-stk", IconKind::Sticker, "Sticker", 0))
                     .child(seg_btn("pick-tab-emo", IconKind::Smile, "Emoji", 1))
-                    .child(seg_btn("pick-tab-gif", IconKind::Image, "GIF", 2)),
+                    .child(seg_btn("pick-tab-gif", IconKind::Image, "GIF & Meme", 2)),
             )
             .child(
                 div()
@@ -2011,6 +2014,61 @@ impl PickerView {
         col.into_any_element()
     }
 
+    fn render_meme_topics(&self, query: &str, saved_only: bool, lang: Lang, pal: Palette) -> impl IntoElement {
+        let trending = ("", t(lang, "Thịnh hành", "Trending"));
+        let store = self.store.clone();
+        let topics = media_actions::MEME_TOPICS
+            .iter()
+            .map(|topic| (topic.query, t(lang, topic.vi, topic.en)));
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(5.0))
+            .pb(px(10.0))
+            .child(
+                div()
+                    .id("gif-saved-topic")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .bg(if saved_only { pal.accent_soft } else { pal.surface2 })
+                    .text_color(if saved_only { pal.accent_fg } else { pal.text2 })
+                    .text_size(px(11.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent_soft))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        media_actions::show_saved_gifs(store.clone(), cx);
+                    })
+                    .child(icon(IconKind::Heart, 12.0, pal.accent_fg))
+                    .child(t(lang, "Đã lưu", "Saved")),
+            )
+            .children(std::iter::once(trending).chain(topics).enumerate().map(
+                |(index, (term, label))| {
+                    let store = self.store.clone();
+                    let active = !saved_only && query == term;
+                    div()
+                        .id(("gif-topic", index))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(if active { pal.accent_soft } else { pal.surface2 })
+                        .text_color(if active { pal.accent_fg } else { pal.text2 })
+                        .text_size(px(11.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.accent_soft))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            media_actions::open_gif_search(store.clone(), term, cx);
+                        })
+                        .child(label)
+                },
+            ))
+    }
+
     fn render_gif_tab(
         &self,
         items: &[api::GifItem],
@@ -2075,6 +2133,9 @@ impl PickerView {
             );
         }
 
+        let topic_keyword = media_actions::MEME_TOPICS.iter()
+            .find(|topic| topic.query == kw)
+            .map(|topic| topic.keyword);
         // Bố cục Pinterest Masonry chuẩn theo đúng tỉ lệ thật từng GIF (2 cột thường, 3 cột phóng to):
         // Mặc định hiển thị khung tĩnh 0 cực nhẹ (0% giật giao diện), rê chuột vào ô nào chỉ phát động đúng ô đó!
         let cols: usize = if big { 3 } else { 2 };
@@ -2180,12 +2241,16 @@ impl PickerView {
                 };
 
                 let st_send = self.store.clone();
+                let st_save = self.store.clone();
+                let to_save = gif.clone();
+                let saved = self.store.read(cx).gif_saved.iter().any(|item| item.url == gif.url);
                 let hover_key = tile_key.clone();
                 col_div = col_div.child(
                     div()
                         .id(SharedString::from(tile_key))
                         .w_full()
                         .h(px(tile_h))
+                        .relative()
                         .rounded(px(8.0))
                         .overflow_hidden()
                         .bg(pal.surface2)
@@ -2237,9 +2302,33 @@ impl PickerView {
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             media_cache::clear_gif_hover_frames();
-                            media_actions::send_gif_now(st_send.clone(), gif.clone(), cx);
+                            media_actions::send_gif_now(st_send.clone(), gif.clone(), topic_keyword, cx);
                         })
-                        .child(inner),
+                        .child(inner)
+                        .child(
+                            div()
+                                .id(("save-gif", idx))
+                                .absolute()
+                                .top(px(5.0))
+                                .right(px(5.0))
+                                .size(px(25.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(pal.surface)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    media_actions::toggle_saved_gif(st_save.clone(), to_save.clone(), cx);
+                                })
+                                .child(icon(
+                                    if saved { IconKind::HeartFilled } else { IconKind::Heart },
+                                    14.0,
+                                    if saved { pal.accent_fg } else { pal.text },
+                                )),
+                        ),
                 );
             }
 
@@ -2388,7 +2477,20 @@ impl Render for PickerView {
         let body_content: AnyElement = if tab == 1 {
             self.render_emoji_tab(&emoji_entries, &query, effective_big, lang, pal, cx)
         } else if tab == 2 {
-            self.render_gif_tab(&gif_items, gif_loading, &gif_err, &kw, effective_big, lang, pal, cx)
+            let saved_only = self.store.read(cx).gif_saved_only;
+            if saved_only {
+                let saved = self.store.read(cx).gif_saved.clone();
+                if saved.is_empty() {
+                    Self::stub_text(
+                        t(lang, "Bấm trái tim trên meme để lưu.", "Tap the heart on a meme to save it."),
+                        pal,
+                    )
+                } else {
+                    self.render_gif_tab(&saved, false, "", "", effective_big, lang, pal, cx)
+                }
+            } else {
+                self.render_gif_tab(&gif_items, gif_loading, &gif_err, &kw, effective_big, lang, pal, cx)
+            }
         } else if let Some(pv) = pack_view {
             let items = pack_hits.get(&pv).cloned().unwrap_or_default();
             let loading = pack_loading.contains(&pv);
@@ -2505,6 +2607,9 @@ impl Render for PickerView {
                 .overflow_y_scroll()
                 .track_scroll(&self.body_scroll)
                 .p(px(10.0))
+                .when(tab == 2, |body| {
+                    body.child(self.render_meme_topics(&kw, self.store.read(cx).gif_saved_only, lang, pal))
+                })
                 .child(body_content),
         );
 

@@ -29,11 +29,11 @@ build_deb() {
       "$stage/usr/bin" \
       "$stage/usr/share/applications" \
       "$stage/usr/share/metainfo" \
-      "$stage/usr/share/icons/hicolor/256x256/apps"
+      "$stage/usr/share/icons/hicolor/512x512/apps"
     install -Dm755 "$BIN" "$stage/usr/bin/zali"
     install -Dm644 packaging/linux/zali.desktop "$stage/usr/share/applications/zali.desktop"
     install -Dm644 packaging/linux/io.zali.Zali.metainfo.xml "$stage/usr/share/metainfo/io.zali.Zali.metainfo.xml"
-    install -Dm644 assets/zali.png "$stage/usr/share/icons/hicolor/256x256/apps/zali.png"
+    install -Dm644 assets/zali.png "$stage/usr/share/icons/hicolor/512x512/apps/zali.png"
     cat > "$stage/DEBIAN/control" <<EOF
 Package: zali
 Version: ${VERSION}
@@ -77,13 +77,13 @@ Zali is a native GPU-accelerated Rust desktop client for Zalo built with GPUI.
 install -Dm755 "$BIN" %{buildroot}/usr/bin/zali
 install -Dm644 "$ROOT_DIR/packaging/linux/zali.desktop" %{buildroot}/usr/share/applications/zali.desktop
 install -Dm644 "$ROOT_DIR/packaging/linux/io.zali.Zali.metainfo.xml" %{buildroot}/usr/share/metainfo/io.zali.Zali.metainfo.xml
-install -Dm644 "$ROOT_DIR/assets/zali.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/zali.png
+install -Dm644 "$ROOT_DIR/assets/zali.png" %{buildroot}/usr/share/icons/hicolor/512x512/apps/zali.png
 
 %files
 /usr/bin/zali
 /usr/share/applications/zali.desktop
 /usr/share/metainfo/io.zali.Zali.metainfo.xml
-/usr/share/icons/hicolor/256x256/apps/zali.png
+/usr/share/icons/hicolor/512x512/apps/zali.png
 EOF
     rpmbuild --define "_topdir $top" -bb "$top/SPECS/zali.spec"
     find "$top/RPMS" -name '*.rpm' -exec cp -f {} "$DIST_DIR/" \;
@@ -100,13 +100,13 @@ build_appimage() {
   mkdir -p "$appdir/usr/bin" \
     "$appdir/usr/share/applications" \
     "$appdir/usr/share/metainfo" \
-    "$appdir/usr/share/icons/hicolor/256x256/apps"
+    "$appdir/usr/share/icons/hicolor/512x512/apps"
   install -Dm755 "$BIN" "$appdir/usr/bin/zali"
   install -Dm644 packaging/linux/zali.desktop "$appdir/zali.desktop"
   install -Dm644 packaging/linux/zali.desktop "$appdir/usr/share/applications/zali.desktop"
   install -Dm644 packaging/linux/io.zali.Zali.metainfo.xml "$appdir/usr/share/metainfo/io.zali.Zali.metainfo.xml"
   install -Dm644 assets/zali.png "$appdir/zali.png"
-  install -Dm644 assets/zali.png "$appdir/usr/share/icons/hicolor/256x256/apps/zali.png"
+  install -Dm644 assets/zali.png "$appdir/usr/share/icons/hicolor/512x512/apps/zali.png"
   cat > "$appdir/AppRun" <<'EOF'
 #!/usr/bin/env bash
 HERE="$(dirname "$(readlink -f "$0")")"

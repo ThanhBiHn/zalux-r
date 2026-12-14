@@ -5686,7 +5686,7 @@ impl StickerPack {
     }
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct GifItem {
     pub id: String,
     pub url: String,
@@ -6137,7 +6137,11 @@ pub async fn gif_search(query: &str) -> Result<Vec<GifItem>, String> {
     if query.trim().is_empty() {
         return gif_trending().await;
     }
-    let v = core().gif_search(query, 0, 36).await?;
+    gif_search_page(query, 36).await
+}
+
+pub async fn gif_search_page(query: &str, limit: i64) -> Result<Vec<GifItem>, String> {
+    let v = core().gif_search(query, 0, limit).await?;
     Ok(parse_gif_items(&v))
 }
 

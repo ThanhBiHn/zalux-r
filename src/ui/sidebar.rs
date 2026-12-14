@@ -5102,12 +5102,10 @@ fn render_threads_empty_state(
         )
     };
 
-    let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+    let logo_el: AnyElement = if let Some(logo) = media_cache::zali_logo(80) {
         img(ImageSource::Render(logo))
             .size(px(44.0))
-            .rounded(px(11.0))
-            .object_fit(ObjectFit::Cover)
-            .opacity(0.8)
+            .object_fit(ObjectFit::Contain)
             .into_any_element()
     } else {
         div()

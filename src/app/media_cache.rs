@@ -219,7 +219,9 @@ impl CacheInner {
 
 static CACHE: OnceLock<Mutex<CacheInner>> = OnceLock::new();
 static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
-static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+const LOGO_SIZES: [u32; 10] = [16, 24, 32, 40, 48, 64, 80, 104, 160, 256];
+static LOGO_IMAGES: [OnceLock<Option<Arc<RenderImage>>>; LOGO_SIZES.len()] =
+    [const { OnceLock::new() }; LOGO_SIZES.len()];
 static TICK: AtomicU64 = AtomicU64::new(1);
 static LIGHTBOX_GEN: AtomicU64 = AtomicU64::new(1);
 static DROPPED_BYTES_SINCE_PURGE: std::sync::atomic::AtomicUsize =
@@ -663,10 +665,19 @@ pub fn decode_sprite_sticker(
     }
 }
 
-/// Logo Zali nhúng sẵn dạng `Arc<RenderImage>`.
-pub fn zalux_logo() -> Option<Arc<RenderImage>> {
-    LOGO_IMG
-        .get_or_init(|| decode_bytes_to_render_image(include_bytes!("../../assets/zali.png"), 0))
+/// Prefilter the logo near its display size before GPUI samples the texture.
+pub fn zali_logo(device_pixels: u32) -> Option<Arc<RenderImage>> {
+    let index = LOGO_SIZES
+        .partition_point(|size| *size < device_pixels)
+        .min(LOGO_SIZES.len() - 1);
+    LOGO_IMAGES[index]
+        .get_or_init(|| {
+            decode_bytes_to_render_image_sized(
+                include_bytes!("../../assets/zali.png"),
+                LOGO_SIZES[index],
+                0,
+            )
+        })
         .clone()
 }
 

@@ -6,6 +6,7 @@ pub mod chat_actions;
 pub mod events;
 pub mod media_actions;
 pub mod media_cache;
+mod memes;
 pub mod social_actions;
 pub mod store;
 pub mod types;

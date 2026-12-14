@@ -9,11 +9,86 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gpui::{App, AsyncApp, Entity};
 
 use crate::api;
+use crate::app::memes;
 use crate::app::{spawn_bg, AppEvent, AppStore};
 use crate::i18n::t;
 
 /// Số section bộ tối đa hiển thị ở view chính (Zalo: 12).
 pub const MAIN_PACK_LIMIT: usize = 12;
+
+pub struct MemeTopic {
+    pub keyword: &'static str,
+    pub vi: &'static str,
+    pub en: &'static str,
+    pub query: &'static str,
+}
+
+/// Short, curated queries shared by the composer and the GIF picker.
+pub const MEME_TOPICS: &[MemeTopic] = &[
+    MemeTopic { keyword: "cười", vi: "Cười xỉu", en: "Can't stop laughing", query: "laughing reaction meme" },
+    MemeTopic { keyword: "meme", vi: "Meme Việt", en: "Vietnamese memes", query: "Vietnamese reaction meme" },
+    MemeTopic { keyword: "mèo", vi: "Mèo tấu hài", en: "Funny cats", query: "funny cat meme" },
+    MemeTopic { keyword: "chó", vi: "Cún lầy", en: "Funny dogs", query: "funny dog meme" },
+    MemeTopic { keyword: "bất ngờ", vi: "Ủa gì vậy?", en: "Wait, what?", query: "confused shocked reaction" },
+    MemeTopic { keyword: "ngại", vi: "Quê quá", en: "Awkward", query: "awkward cringe meme" },
+    MemeTopic { keyword: "bó tay", vi: "Bó tay", en: "Facepalm", query: "facepalm reaction meme" },
+    MemeTopic { keyword: "buồn", vi: "Khóc ngang", en: "Crying", query: "dramatic crying meme" },
+    MemeTopic { keyword: "giận", vi: "Dỗi rồi", en: "Sulking", query: "angry funny reaction" },
+    MemeTopic { keyword: "ngủ", vi: "Hết pin", en: "Out of energy", query: "tired sleepy reaction meme" },
+    MemeTopic { keyword: "ngầu", vi: "Ngầu lòi", en: "Too cool", query: "cool sunglasses reaction meme" },
+    MemeTopic { keyword: "tuyệt vời", vi: "Đỉnh nóc", en: "That was epic", query: "funny applause reaction" },
+    MemeTopic { keyword: "chúc mừng", vi: "Ăn mừng", en: "Celebration", query: "celebration dance meme" },
+    MemeTopic { keyword: "ok", vi: "Chốt đơn", en: "It's a deal", query: "thumbs up reaction meme" },
+    MemeTopic { keyword: "cảm ơn", vi: "Đa tạ", en: "Thank you", query: "funny thank you reaction" },
+    MemeTopic { keyword: "capybara", vi: "Capybara", en: "Capybaras", query: "capybara funny meme" },
+    MemeTopic { keyword: "doge", vi: "Doge", en: "Doge", query: "doge shiba reaction meme" },
+    MemeTopic { keyword: "liếc", vi: "Liếc nhẹ", en: "Side-eye", query: "side eye reaction meme" },
+    MemeTopic { keyword: "hóng", vi: "Hóng drama", en: "Here for the drama", query: "popcorn drama reaction meme" },
+];
+
+impl MemeTopic {
+    fn alternate(&self) -> &'static str {
+        match self.keyword {
+            "cười" => "funny animal laughing",
+            "meme" => "meme hài Việt Nam",
+            "mèo" => "cat side eye",
+            "chó" => "dog confused reaction",
+            "bất ngờ" => "shocked cat reaction",
+            "ngại" => "awkward smile reaction",
+            "bó tay" => "disappointed facepalm funny",
+            "buồn" => "crying cat reaction",
+            "giận" => "angry cat funny",
+            "ngủ" => "falling asleep funny",
+            "ngầu" => "cool cat reaction",
+            "tuyệt vời" => "celebration hype meme",
+            "chúc mừng" => "party animal meme",
+            "ok" => "okay deal reaction",
+            "cảm ơn" => "thank you bow reaction",
+            "capybara" => "capybara chill reaction",
+            "doge" => "shiba inu funny reaction",
+            "liếc" => "cat side eye",
+            "hóng" => "eating popcorn reaction",
+            _ => self.keyword,
+        }
+    }
+}
+
+async fn topic_gifs(topic: &MemeTopic, limit: i64) -> Result<Vec<Vec<api::GifItem>>, String> {
+    let (primary, alternate) = tokio::join!(
+        api::gif_search_page(topic.query, limit),
+        api::gif_search_page(topic.alternate(), limit),
+    );
+    match (primary, alternate) {
+        (Ok(a), Ok(b)) => Ok(vec![a, b]),
+        (Ok(items), Err(_)) | (Err(_), Ok(items)) => Ok(vec![items]),
+        (Err(error), Err(_)) => Err(error),
+    }
+}
+
+pub async fn suggest_meme_gifs(uid: String, topic: &'static MemeTopic) -> Vec<api::GifItem> {
+    let (prefs, sources) = tokio::join!(memes::load(uid), topic_gifs(topic, 8));
+    memes::mix(&prefs, sources.unwrap_or_default(), 2)
+}
 
 fn pack_inflight(cat: i64) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -66,31 +141,56 @@ pub fn load_emoji(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn load_gifs(store: Entity<AppStore>, query: String, cx: &mut App) {
-    let gen = store.update(cx, |s, cx| {
+    let (gen, session_gen, uid, saves_gen) = store.update(cx, |s, cx| {
         s.gif_search_gen = s.gif_search_gen.wrapping_add(1);
+        s.gif_saved_only = false;
         s.gif_loading = true;
         s.gif_err.clear();
         cx.notify();
-        s.gif_search_gen
+        (s.gif_search_gen, s.session_gen, s.my_uid.clone(), s.gif_saves_gen)
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
-            if query.trim().is_empty() {
-                api::gif_trending().await
+            let prefs = memes::load(uid).await;
+            let gifs = if let Some(topic) = MEME_TOPICS.iter().find(|topic| topic.query == query) {
+                topic_gifs(topic, 18).await.map(|sources| memes::mix(&prefs, sources, 36))
+            } else if query.trim().is_empty() {
+                let preferred = prefs
+                    .preferred_topic()
+                    .and_then(|key| MEME_TOPICS.iter().find(|topic| topic.keyword == key));
+                if let Some(topic) = preferred {
+                    let (trending, matches) =
+                        tokio::join!(api::gif_trending(), api::gif_search_page(topic.query, 12));
+                    match (trending, matches) {
+                        (Ok(a), Ok(b)) => Ok(memes::mix(&prefs, vec![a, b], 36)),
+                        (Ok(items), Err(_)) | (Err(_), Ok(items)) => Ok(items),
+                        (Err(error), Err(_)) => Err(error),
+                    }
+                } else {
+                    api::gif_trending().await
+                }
             } else {
                 api::gif_search(&query).await
-            }
+            };
+            (gifs, prefs.saved)
         })
         .await;
         store.update(cx, |s, cx| {
-            if s.gif_search_gen != gen {
+            if s.gif_search_gen != gen || s.session_gen != session_gen {
                 return;
             }
             match res {
-                Ok(Ok(items)) => s.gif_items = items,
-                Ok(Err(e)) => {
-                    s.gif_err = e;
-                    s.gif_items.clear();
+                Ok((gifs, saved)) => {
+                    if s.gif_saves_gen == saves_gen && !s.gif_saving {
+                        s.gif_saved = saved;
+                    }
+                    match gifs {
+                        Ok(items) => s.gif_items = items,
+                        Err(err) => {
+                            s.gif_err = err;
+                            s.gif_items.clear();
+                        }
+                    }
                 }
                 Err(e) => {
                     s.gif_err = e.to_string();
@@ -104,7 +204,66 @@ pub fn load_gifs(store: Entity<AppStore>, query: String, cx: &mut App) {
     .detach();
 }
 
-pub fn send_gif_now(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
+pub fn show_saved_gifs(store: Entity<AppStore>, cx: &mut App) {
+    let (uid, session_gen, saves_gen) = store.update(cx, |s, cx| {
+        s.gif_saved_only = true;
+        cx.notify();
+        (s.my_uid.clone(), s.session_gen, s.gif_saves_gen)
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(prefs) = spawn_bg(memes::load(uid)).await {
+            store.update(cx, |s, cx| {
+                if s.session_gen == session_gen && s.gif_saves_gen == saves_gen && !s.gif_saving {
+                    s.gif_saved = prefs.saved;
+                    cx.notify();
+                }
+            });
+        }
+    }).detach();
+}
+
+pub fn toggle_saved_gif(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
+    let request = store.update(cx, |s, cx| {
+        if s.gif_saving || !s.logged_in {
+            return None;
+        }
+        s.gif_saving = true;
+        s.gif_saves_gen = s.gif_saves_gen.wrapping_add(1);
+        let save = !s.gif_saved.iter().any(|item| item.url == gif.url);
+        cx.notify();
+        Some((s.my_uid.clone(), s.session_gen, save))
+    });
+    let Some((uid, session_gen, save)) = request else { return };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = spawn_bg(memes::set_saved(uid, gif, save)).await;
+        store.update(cx, |s, cx| {
+            if s.session_gen != session_gen {
+                return;
+            }
+            s.gif_saving = false;
+            if let Ok(Ok(prefs)) = result {
+                s.gif_saved = prefs.saved;
+            } else {
+                s.show_toast(t(s.lang(), "Không lưu được meme.", "Could not save the meme."), true, cx);
+            }
+            cx.notify();
+        });
+    }).detach();
+}
+
+pub fn open_gif_search(store: Entity<AppStore>, query: &str, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.sticker_open = true;
+        s.pick_tab = 2;
+        s.sticker_kw = query.to_owned();
+        cx.notify();
+    });
+    load_gifs(store, query.to_owned(), cx);
+}
+
+pub fn send_gif_now(
+    store: Entity<AppStore>, gif: api::GifItem, topic: Option<&'static str>, cx: &mut App,
+) {
     let tid = store.update(cx, |s, cx| {
         let Some(tid) = s.active.clone() else {
             let lang = s.lang();
@@ -122,14 +281,21 @@ pub fn send_gif_now(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
         s.sticker_open = false;
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
-        Some(tid)
+        Some((tid, s.my_uid.clone(), s.session_gen))
     });
-    let Some(tid) = tid else {
+    let Some((tid, uid, session_gen)) = tid else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let res = spawn_bg(async move { api::send_gif(&tid_bg, &gif).await }).await;
+        let res = spawn_bg(async move {
+            api::send_gif(&tid_bg, &gif).await?;
+            memes::note_sent(uid, gif.url, topic).await;
+            Ok::<_, String>(())
+        }).await;
+        if !store.read_with(cx, |s, _| s.session_gen == session_gen) {
+            return;
+        }
         match res {
             Ok(Ok(())) => {
                 let st = store.clone();

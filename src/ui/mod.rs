@@ -431,11 +431,12 @@ impl Focusable for RootShell {
 /// Server-Side Decorations (`Decorations::Client`). Không bao giờ hiện trên Windows/macOS/KDE/X11.
 fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpui::AnyElement {
     let is_max = window.is_maximized();
-    let logo_el = if let Some(logo) = crate::app::media_cache::zalux_logo() {
+    let logo_el = if let Some(logo) =
+        crate::app::media_cache::zali_logo((16.0 * window.scale_factor()).ceil() as u32)
+    {
         gpui::img(gpui::ImageSource::Render(logo))
             .size(px(16.0))
-            .rounded(px(4.0))
-            .object_fit(gpui::ObjectFit::Cover)
+            .object_fit(gpui::ObjectFit::Contain)
             .into_any_element()
     } else {
         div()
@@ -738,6 +739,26 @@ impl Render for RootShell {
         let needs_csd = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
 
         if !logged_in {
+            let content = if self.store.read(cx).restoring_session {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(
+                        crate::app::media_cache::zali_logo(
+                            (104.0 * window.scale_factor()).ceil() as u32,
+                        )
+                        .map(|logo| {
+                            gpui::img(gpui::ImageSource::Render(logo))
+                                .size(px(104.0))
+                                .object_fit(gpui::ObjectFit::Contain)
+                        }),
+                    )
+                    .into_any_element()
+            } else {
+                login::render_login(&self.store, window, cx)
+            };
             let mut login_root = div()
                 .id("zalioot-login")
                 .track_focus(&self.focus_handle)
@@ -755,7 +776,7 @@ impl Render for RootShell {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .child(login::render_login(&self.store, window, cx)),
+                        .child(content),
                 )
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))

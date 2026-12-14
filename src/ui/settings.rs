@@ -2449,18 +2449,11 @@ impl SettingsModalView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
-            div()
+        let logo_el: AnyElement = if let Some(logo) = media_cache::zali_logo(64) {
+            img(ImageSource::Render(logo))
                 .size(px(40.0))
-                .rounded(px(10.0))
-                .overflow_hidden()
                 .flex_shrink_0()
-                .child(
-                    img(ImageSource::Render(logo))
-                        .size(px(40.0))
-                        .rounded(px(10.0))
-                        .object_fit(ObjectFit::Cover),
-                )
+                .object_fit(ObjectFit::Contain)
                 .into_any_element()
         } else {
             div()
@@ -3735,11 +3728,10 @@ impl Render for SettingsModalView {
             this.close(cx);
         });
 
-        let header_logo: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+        let header_logo: AnyElement = if let Some(logo) = media_cache::zali_logo(48) {
             img(ImageSource::Render(logo))
                 .size(px(28.0))
-                .rounded(px(7.0))
-                .object_fit(ObjectFit::Cover)
+                .object_fit(ObjectFit::Contain)
                 .flex_shrink_0()
                 .into_any_element()
         } else {

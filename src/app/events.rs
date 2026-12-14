@@ -155,6 +155,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                 .unwrap_or("?")
                 .to_string();
             let accepted = store.update(cx, |s, cx| {
+                s.restoring_session = false;
                 if s.session_gen != boot_gen && s.logged_in {
                     return false;
                 }
@@ -189,6 +190,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             });
         } else {
             let should_qr = store.update(cx, |s, cx| {
+                s.restoring_session = false;
                 if s.session_gen != boot_gen && s.logged_in {
                     return false;
                 }

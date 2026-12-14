@@ -6,7 +6,7 @@
 //! - Dán ảnh/tệp trực tiếp từ clipboard (`on_paste` + `Ctrl/Cmd+V` fallback cho Wayland)
 //!   và kéo-thả tệp từ trình quản lý tệp (`on_drop::<ExternalPaths>`).
 //! - Thanh xem trước trả lời (`reply_to`), thanh đính kèm chờ gửi (`pending_attachments`),
-//!   gợi ý `@mention` trong nhóm, gợi ý `:shortcode:` emoji, gợi ý sticker tự động,
+//!   gợi ý `@mention` trong nhóm, gợi ý `:shortcode:` emoji, gợi ý sticker và GIF tự động,
 //!   chỉ báo đang soạn tin (`typing_until`).
 //! - Thanh định dạng văn bản giàu `Aa` (`ComposerFmt`: Đậm, Nghiêng, Gạch chân, Gạch ngang,
 //!   Cỡ chữ Thường/18/22, Màu chữ, Danh sách dấu chấm `lst_2` / đánh số `lst_1`,
@@ -287,10 +287,16 @@ pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
         (
             &[
                 "haha", "hihi", "hehe", "kaka", "hoho", "ha ha", "cuoi", "buon cuoi", "mac cuoi",
-                "cuoi xiu", "lol", "lmao", "hai qua", "hai huoc", "cuoi chet",
+                "cuoi xiu", "lol", "lmao", "hai qua", "hai huoc", "cuoi chet", "cuoi ia",
+                "cuoi rot ham", "tau hai", "het cuu",
             ],
             "cười",
         ),
+        (&["meme", "meme viet", "meme viet nam"], "meme"),
+        (&["capybara", "ca bi ba ra"], "capybara"),
+        (&["doge", "cho shiba"], "doge"),
+        (&["liec nhe", "liec xeo", "side eye"], "liếc"),
+        (&["hong drama", "hong chuyen", "hong hot"], "hóng"),
         (
             &[
                 "cam on", "cam on anh", "cam on chi", "cam on em", "cam on ban", "cam on nhieu",
@@ -392,7 +398,7 @@ pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
         ),
         (
             &[
-                "troi oi", "ua", "ha", "wtf", "that ha", "ao that", "bat ngo", "soc", "wow",
+                "troi oi", "ua", "ua gi vay", "ha", "wtf", "that ha", "ao that", "bat ngo", "soc", "wow",
                 "oi troi", "vai", "xiu", "khong the tin",
             ],
             "bất ngờ",
@@ -774,6 +780,7 @@ pub struct ComposerView {
     emoji_suggest_start: Option<usize>,
     emoji_suggestions: Vec<ShortcodeSuggestItem>,
     suggested_stickers: Vec<api::StickerHit>,
+    suggested_gifs: Vec<api::GifItem>,
     suggest_kw_last: Option<String>,
     suggest_dismissed_kw: Option<String>,
     suggest_gen: u64,
@@ -964,7 +971,9 @@ impl ComposerView {
                     this.emoji_suggest_start = None;
                     this.emoji_suggestions.clear();
                     this.suggested_stickers.clear();
+                    this.suggested_gifs.clear();
                     this.suggest_kw_last = None;
+                    this.suggest_gen = this.suggest_gen.wrapping_add(1);
                     cx.notify();
                 }
                 AppEvent::FocusComposer => {
@@ -982,6 +991,7 @@ impl ComposerView {
             emoji_suggest_start: None,
             emoji_suggestions: Vec::new(),
             suggested_stickers: Vec::new(),
+            suggested_gifs: Vec::new(),
             suggest_kw_last: None,
             suggest_dismissed_kw: None,
             suggest_gen: 0,
@@ -1060,9 +1070,37 @@ impl ComposerView {
             self.suggest_dismissed_kw = None;
             self.suggest_gen = self.suggest_gen.wrapping_add(1);
             let gen = self.suggest_gen;
+            self.suggested_stickers.clear();
+            self.suggested_gifs.clear();
             if let Some(kw) = next_kw {
-                // Xoá ngay dải cũ khi chuyển sang từ/cụm từ mới để không hiện nhầm sticker của từ cũ.
-                self.suggested_stickers.clear();
+                if let Some(topic) = media_actions::MEME_TOPICS.iter().find(|topic| topic.keyword == kw) {
+                    let (session_gen, thread, uid) = {
+                        let s = self.store.read(cx);
+                        (s.session_gen, s.active.clone(), s.my_uid.clone())
+                    };
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(350))
+                            .await;
+                        let is_current = |this: &mut Self, cx: &mut Context<Self>| {
+                            let s = this.store.read(cx);
+                            this.suggest_gen == gen && s.session_gen == session_gen && s.active == thread
+                        };
+                        if !weak.update(cx, is_current).unwrap_or(false) || thread.is_none() {
+                            return;
+                        }
+                        let Ok(items) = spawn_bg(media_actions::suggest_meme_gifs(uid, topic)).await else {
+                            return;
+                        };
+                        let _ = weak.update(cx, |this, cx| {
+                            if is_current(this, cx) {
+                                this.suggested_gifs = items.into_iter().take(2).collect();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 cx.spawn(async move |weak, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(210))
@@ -1100,8 +1138,6 @@ impl ComposerView {
                     });
                 })
                 .detach();
-            } else {
-                self.suggested_stickers.clear();
             }
         }
     }
@@ -1843,6 +1879,12 @@ impl ComposerView {
             6
         };
 
+        let has_gifs = !self.suggested_gifs.is_empty();
+        let topic = self.suggest_kw_last.as_deref().and_then(|keyword| {
+            media_actions::MEME_TOPICS.iter().find(|topic| topic.keyword == keyword)
+        });
+        let gif_count = if beside_emoji_picker || vw < 820.0 { 1 } else { 2 };
+        let sticker_count = if has_gifs { max_stickers - gif_count - 1 } else { max_stickers };
         let mut card = div()
             .id("composer-sticker-suggest-card")
             .flex()
@@ -1872,7 +1914,7 @@ impl ComposerView {
                     .child(t(lang, "Gợi ý", "Suggest")),
             );
 
-        for (idx, st) in self.suggested_stickers.iter().take(max_stickers).enumerate() {
+        for (idx, st) in self.suggested_stickers.iter().take(sticker_count).enumerate() {
             let sid = st.id;
             let cid = st.cat_id;
             let kind = st.kind;
@@ -1895,7 +1937,9 @@ impl ComposerView {
                         cx.stop_propagation();
                         this.set_draft_and_focus(String::new(), window, cx);
                         this.suggested_stickers.clear();
+                        this.suggested_gifs.clear();
                         this.suggest_kw_last = None;
+                        this.suggest_gen = this.suggest_gen.wrapping_add(1);
                         media_actions::send_sticker_now(store_send.clone(), sid, cid, kind, cx);
                     }))
                     .child(crate::ui::common::render_picker_sticker_img(
@@ -1907,6 +1951,64 @@ impl ComposerView {
                         pal,
                         cx,
                     )),
+            );
+        }
+
+        for (idx, gif) in self.suggested_gifs.iter().take(gif_count).enumerate() {
+            let src = if gif.preview.is_empty() { &gif.url } else { &gif.preview };
+            let preview = render_async_img(&self.store, src, 116, 0, 46.0, 44.0, 8.0, pal, cx);
+            let store = self.store.clone();
+            let gif = gif.clone();
+            let topic_keyword = topic.map(|topic| topic.keyword);
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("composer-suggest-gif-{idx}")))
+                    .relative()
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |d| d.opacity(0.85))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.suggest_dismissed_kw = this.suggest_kw_last.clone();
+                        media_actions::send_gif_now(store.clone(), gif.clone(), topic_keyword, cx);
+                        cx.notify();
+                    }))
+                    .child(preview)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(2.0))
+                            .right(px(2.0))
+                            .px(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(hexa(0x000000, 0.72))
+                            .text_size(px(8.0))
+                            .text_color(hex(0xffffff))
+                            .child("GIF"),
+                    ),
+            );
+        }
+
+        if let Some(topic) = topic {
+            let store = self.store.clone();
+            card = card.child(
+                div()
+                    .id("composer-more-memes")
+                    .px(px(6.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .text_size(px(11.0))
+                    .text_color(pal.accent)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        media_actions::open_gif_search(store.clone(), topic.query, cx);
+                    })
+                    .child("Meme"),
             );
         }
 
@@ -2683,7 +2785,7 @@ impl Render for ComposerView {
         // Gợi ý sticker dạng thẻ nổi overlay (hiện cả khi đang mở Emoji Picker để bổ sung ngay khi chọn emoji!).
         let beside_emoji_picker = picker_open && pick_tab == 1;
         if (!picker_open || beside_emoji_picker)
-            && !self.suggested_stickers.is_empty()
+            && (!self.suggested_stickers.is_empty() || !self.suggested_gifs.is_empty())
             && self.suggest_kw_last.is_some()
             && self.suggest_dismissed_kw != self.suggest_kw_last
         {
@@ -2969,6 +3071,8 @@ mod tests {
         assert_eq!(sticker_suggest_keyword("Cảm ơn anh").as_deref(), Some("cảm ơn"));
         assert_eq!(sticker_suggest_keyword("cam on nhieu").as_deref(), Some("cảm ơn"));
         assert_eq!(sticker_suggest_keyword("haha buồn cười").as_deref(), Some("cười"));
+        assert_eq!(sticker_suggest_keyword("Cười rớt hàm").as_deref(), Some("cười"));
+        assert_eq!(sticker_suggest_keyword("Meme Việt").as_deref(), Some("meme"));
         // Chuyển sang cụm từ mới ở cuối câu -> gợi ý đổi sang cụm mới (không kẹt "xin chào").
         assert_eq!(
             sticker_suggest_keyword("Chào anh, cảm ơn anh").as_deref(),

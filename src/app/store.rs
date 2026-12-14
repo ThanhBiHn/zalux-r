@@ -24,6 +24,7 @@ pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 pub struct AppStore {
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
+    pub restoring_session: bool,
     pub logged_in: bool,
     pub account: String,
     pub my_uid: String,
@@ -132,6 +133,10 @@ pub struct AppStore {
     pub sticker_searching: bool,
     pub sticker_search_err: String,
     pub gif_items: Vec<api::GifItem>,
+    pub gif_saved: Vec<api::GifItem>,
+    pub gif_saved_only: bool,
+    pub gif_saves_gen: u64,
+    pub gif_saving: bool,
     pub gif_loading: bool,
     pub gif_err: String,
     pub gif_search_gen: u64,
@@ -267,6 +272,7 @@ impl AppStore {
         let labels = api::cached_labels();
         Self {
             session_gen: api::current_session_gen(),
+            restoring_session: true,
             logged_in: false,
             account: String::new(),
             my_uid: String::new(),
@@ -363,6 +369,10 @@ impl AppStore {
             sticker_searching: false,
             sticker_search_err: String::new(),
             gif_items: Vec::new(),
+            gif_saved: Vec::new(),
+            gif_saved_only: false,
+            gif_saves_gen: 0,
+            gif_saving: false,
             gif_loading: false,
             gif_err: String::new(),
             gif_search_gen: 0,
@@ -640,6 +650,10 @@ impl AppStore {
         self.sticker_recent.clear();
         self.sticker_hits.clear();
         self.gif_items.clear();
+        self.gif_saved.clear();
+        self.gif_saved_only = false;
+        self.gif_saving = false;
+        self.gif_saves_gen = self.gif_saves_gen.wrapping_add(1);
 
         self.friends.clear();
         self.friends_loading = false;

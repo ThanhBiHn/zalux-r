@@ -2358,20 +2358,11 @@ fn render_empty_pane(
     lang: Lang,
     pal: Palette,
 ) -> AnyElement {
-    let logo = media_cache::zalux_logo();
+    let logo = media_cache::zali_logo(104);
     let logo_el: AnyElement = if let Some(img_arc) = logo {
-        div()
+        img(ImageSource::Render(img_arc))
             .size(px(64.0))
-            .rounded(px(16.0))
-            .overflow_hidden()
-            .bg(pal.surface2)
-            .shadow_md()
-            .child(
-                img(ImageSource::Render(img_arc))
-                    .size(px(64.0))
-                    .rounded(px(16.0))
-                    .object_fit(ObjectFit::Cover),
-            )
+            .object_fit(ObjectFit::Contain)
             .into_any_element()
     } else {
         div()

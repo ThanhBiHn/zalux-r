@@ -460,8 +460,9 @@ pub fn ensure_windows_aumid_registered() {
     let data_dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let icon_path = data_dir.join("zali.png");
-    if !icon_path.is_file() {
-        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/zali.png"));
+    let logo = include_bytes!("../../assets/zali.png");
+    if std::fs::read(&icon_path).as_deref().ok() != Some(logo.as_slice()) {
+        let _ = std::fs::write(&icon_path, logo);
     }
 
     let subkey = to_wide(&format!(

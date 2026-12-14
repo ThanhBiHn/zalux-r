@@ -1,7 +1,7 @@
 //! Màn hình đăng nhập QR thuần GPUI (400×640).
 //!
 //! Giao diện đăng nhập mã QR trên GPUI:
-//! - Thương hiệu Zali (`media_cache::zalux_logo()`) + tiêu đề & mô tả song ngữ.
+//! - Thương hiệu Zali + tiêu đề & mô tả song ngữ.
 //! - Hiển thị mã QR giải mã trực tiếp từ `data:image/png;base64,...` qua `media_cache::request_image`.
 //! - Khung xem trước tài khoản khi người dùng đã quét mã trên điện thoại (`qr_avatar` + `qr_name`).
 //! - Trạng thái / thông báo lỗi (`qr_msg` / `qr_err`), nút Huỷ (`cancel_qr`) và Lấy mã mới (`start_qr`).
@@ -58,7 +58,7 @@ fn decode_qr_image(
 }
 
 /// Dựng toàn bộ màn hình đăng nhập QR (400×640, tự căn giữa khi cửa sổ lớn hơn).
-pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render_login(store: &Entity<AppStore>, window: &mut Window, cx: &mut App) -> AnyElement {
     let (lang, theme_name, qr_raw, qr_busy, qr_name, qr_avatar, qr_msg, qr_err) = {
         let s = store.read(cx);
         (
@@ -77,26 +77,18 @@ pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App
     let qr_render_img = qr_raw
         .as_deref()
         .and_then(|raw| decode_qr_image(store, raw, cx));
-    let logo_img = media_cache::zalux_logo();
+    let logo_img = media_cache::zali_logo((48.0 * window.scale_factor()).ceil() as u32);
 
     // Header thương hiệu Zali + nút đổi ngôn ngữ gọn góc phải.
     let logo_el: AnyElement = if let Some(logo) = logo_img {
-        div()
-            .size(px(38.0))
-            .rounded(px(10.0))
-            .overflow_hidden()
-            .bg(pal.surface2)
+        img(ImageSource::Render(logo))
+            .size(px(48.0))
             .flex_shrink_0()
-            .child(
-                img(ImageSource::Render(logo))
-                    .size(px(38.0))
-                    .rounded(px(10.0))
-                    .object_fit(ObjectFit::Cover),
-            )
+            .object_fit(ObjectFit::Contain)
             .into_any_element()
     } else {
         div()
-            .size(px(38.0))
+            .size(px(48.0))
             .rounded(px(10.0))
             .bg(pal.accent)
             .flex()
